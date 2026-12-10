@@ -1,0 +1,155 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# omamobile redfin-modem-start: start the Pixel 5's modem remote processor,
+# once per boot, and only when everything it asks for is ready.
+#
+# The modem (it also runs the Wi-Fi firmware, so wlan0 depends on it) asks
+# for its file system (rmtfs), its protection-domain map (pd-mapper) and its
+# files (tqftpserv) the moment it starts. On 2026-12-10 it was started while
+# rmtfs had no partitions to serve, crashed, and the kernel restarted it 16
+# times. So, in order:
+#
+#   1. a hang marker: written and synced before the hardware is touched,
+#      removed when the start has finished either way. A boot that finds it
+#      skips the modem (the phone hung or reset during the last start);
+#      "redfin-modem-start --retry" clears it;
+#   2. rmtfs's four links each lead to a read-only partition;
+#   3. the firmware path holds modem.mdt;
+#   4. rmtfs (QRTR service 14), pd-mapper (64) and tqftpserv (4096) are
+#      registered with the kernel's QRTR name service: asked of QRTR itself,
+#      once a second, with no fixed delay. Without all three after
+#      REDFIN_QRTR_WAIT seconds (60) the modem is not started;
+#   5. automatic crash recovery is turned off for the start, so a modem that
+#      crashes stays down instead of being restarted in a loop, and turned
+#      back on (to what it was) once the modem has run for REDFIN_SETTLE
+#      seconds (15) without leaving "running".
+#
+# It never stops or restarts the modem. After a failure, read the log and
+# reboot.
+#   redfin-modem-start [--retry]
+set -u
+
+rproc_dir=${REDFIN_RPROC_DIR:-/sys/class/remoteproc}
+block=${REDFIN_SYS_BLOCK:-/sys/class/block}
+state=${REDFIN_STATE_DIR:-/var/lib/omamobile}
+rmtfs=${REDFIN_RMTFS_DIR:-/var/lib/rmtfs}
+param=${REDFIN_FW_PARAM:-/sys/module/firmware_class/parameters/path}
+lookup=${REDFIN_QRTR_LOOKUP:-qrtr-lookup}
+qrtr_wait=${REDFIN_QRTR_WAIT:-60}
+rproc_wait=${REDFIN_RPROC_WAIT:-30}
+settle=${REDFIN_SETTLE:-15}
+marker=$state/redfin-modem-bringup-started
+
+log() { echo "redfin-modem: $*"; }
+
+[ "${1:-}" = --retry ] && rm -f "$marker"
+
+if [ -e "$marker" ]; then
+  log "the last start ($(cat "$marker" 2>/dev/null)) never finished; the modem stays off this boot."
+  log "after reading the previous boot's log, retry with: redfin-modem-start --retry"
+  exit 0
+fi
+
+# The remote processor called "modem". Its driver is a module: wait for it.
+r=
+i=0
+while [ "$i" -lt "$rproc_wait" ]; do
+  for c in "$rproc_dir"/remoteproc*; do
+    [ "$(cat "$c/name" 2>/dev/null)" = modem ] && { r=$c; break 2; }
+  done
+  i=$((i + 1))
+  sleep 1
+done
+[ -n "$r" ] || { log "no remote processor called modem after $rproc_wait s"; exit 1; }
+if [ "$(cat "$r/state")" = running ]; then
+  log "already running"
+  exit 0
+fi
+
+# 2. rmtfs's partitions: all four, each a read-only block device.
+for p in modemst1 modemst2 fsg fsc; do
+  real=$(readlink -f "$rmtfs/$p" 2>/dev/null || true)
+  if [ -z "$real" ] || [ ! -b "$real" ]; then
+    log "$rmtfs/$p does not lead to a partition: not starting the modem"
+    exit 1
+  fi
+  if [ "$(cat "$block/${real##*/}/ro" 2>/dev/null)" != 1 ]; then
+    log "$real ($p) is not read-only: not starting the modem"
+    exit 1
+  fi
+done
+
+# 3. The modem's own firmware, where the kernel will look first.
+fw=$(cat "$param" 2>/dev/null || true)
+if [ -z "$fw" ] || [ ! -e "$fw/modem.mdt" ]; then
+  log "no modem.mdt under the firmware path (${fw:-unset}): not starting the modem"
+  exit 1
+fi
+
+# 4. The three services, as QRTR lists them (service numbers, first column).
+missing=
+i=0
+while :; do
+  # shellcheck disable=SC2086  # a command and its arguments
+  have=$(timeout 3 $lookup 2>/dev/null | awk 'NR > 1 { print $1 }')
+  missing=
+  for s in 14 64 4096; do
+    echo "$have" | grep -c "^$s\$" >/dev/null || missing="$missing $s"
+  done
+  [ -z "$missing" ] && break
+  i=$((i + 1))
+  [ "$i" -lt "$qrtr_wait" ] || break
+  sleep 1
+done
+if [ -n "$missing" ]; then
+  log "QRTR services still missing after $qrtr_wait s:$missing (14 rmtfs, 64 pd-mapper, 4096 tqftpserv): not starting the modem"
+  exit 1
+fi
+
+# 1. The marker, on disk before the start.
+mkdir -p "$state"
+date -Is > "$marker"
+sync -f "$marker" 2>/dev/null || sync
+finish() { rm -f "$marker"; sync -f "$state" 2>/dev/null || sync; }
+
+# 5. No automatic restart while it starts.
+recovery=
+if [ -w "$r/recovery" ]; then
+  # The file reads "enabled", "disabled" or "recover"
+  recovery=$(cat "$r/recovery" 2>/dev/null | tr -d '[]' | awk '{ print $1 }')
+  echo disabled > "$r/recovery" 2>/dev/null || recovery=
+fi
+
+if ! echo start > "$r/state"; then
+  log "the start was refused (see dmesg)"
+  finish
+  exit 1
+fi
+
+ok=0
+i=0
+while [ "$i" -lt $((settle + 30)) ]; do
+  s=$(cat "$r/state" 2>/dev/null)
+  if [ "$s" = running ]; then
+    ok=$((ok + 1))
+    [ "$ok" -ge "$settle" ] && break
+  elif [ "$ok" -gt 0 ] || [ "$s" = crashed ]; then
+    log "the modem left \"running\" (now: $s) $ok s after its start; crash recovery stays off, so it is not restarted. See dmesg; reboot to try again."
+    finish
+    exit 1
+  fi
+  i=$((i + 1))
+  sleep 1
+done
+if [ "$ok" -lt "$settle" ]; then
+  log "the modem did not reach \"running\" (now: $(cat "$r/state" 2>/dev/null)); crash recovery stays off. See dmesg; reboot to try again."
+  finish
+  exit 1
+fi
+
+case $recovery in
+  enabled) echo enabled > "$r/recovery" 2>/dev/null || true ;;
+esac
+log "running for $settle s (${r##*/}); crash recovery: $(cat "$r/recovery" 2>/dev/null || echo unknown)"
+finish
+exit 0

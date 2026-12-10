@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+# Pixel 5: the phone woke a day behind (2026-12-10). Carry the wall clock
+# across reboots in a file: restored at boot, before any time-sync client,
+# and saved at shutdown. Never backwards.
+[Unit]
+Description=Omamobile: Pixel 5 wall clock save and restore
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target time-sync.target systemd-timesyncd.service chronyd.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omamobile/redfin-clock restore
+ExecStop=/usr/lib/omamobile/redfin-clock save
+
+[Install]
+WantedBy=sysinit.target

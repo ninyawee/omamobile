@@ -1,0 +1,102 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# omamobile redfin-firmware: one firmware directory for the Pixel 5's
+# Qualcomm stack, and the modem firmware partition mounted read-only.
+#
+# The modem's own firmware (modem.mdt and its segments, the carrier
+# configurations under modem_pr/) lives on the phone, in the vfat partition
+# modem_a or modem_b. It is mounted read-only from the slot this boot runs
+# from, and never written: the storage guard has set the partition read-only,
+# and this script refuses one that is not.
+#
+# Three programs then need to find files, each with its own search:
+#   the kernel   firmware_class.path, /lib/firmware/updates, /lib/firmware
+#   tqftpserv    the same three (it serves the modem's file requests)
+#   pd-mapper    firmware_class.path if it is a directory, else /lib/firmware
+#                alone; it reads every *.jsn map there
+# So firmware_class.path is set to one directory of links, holding the modem
+# partition's image/ entries and the *.jsn maps staged from the owner's
+# factory image (tools/extract-vendor-firmware -d redfin stages them under
+# /usr/lib/firmware/updates). Everything else the kernel asks for (the GPU,
+# ADSP, CDSP, video, IPA, Wi-Fi and Bluetooth files) it finds in
+# /usr/lib/firmware/updates without a link.
+#
+# The path is set, with the maps, before the partition is looked for: a
+# phone whose modem partition cannot be mounted still gets pd-mapper's maps
+# for the other processors, and this unit then fails, which keeps the modem
+# off (omamobile-redfin-modem.service requires it).
+set -eu
+
+block=${REDFIN_SYS_BLOCK:-/sys/class/block}
+mnt=${REDFIN_MODEM_MNT:-/run/modem-fw}
+farm=${REDFIN_FW_DIR:-/run/omamobile/firmware}
+param=${REDFIN_FW_PARAM:-/sys/module/firmware_class/parameters/path}
+lib=${REDFIN_FW_LIB:-/usr/lib/firmware}
+cmdline=${REDFIN_CMDLINE:-/proc/cmdline}
+bootconfig=${REDFIN_BOOTCONFIG:-/proc/bootconfig}
+
+log() { echo "redfin-firmware: $*"; }
+die() { echo "redfin-firmware: $*" >&2; exit 1; }
+
+# The running slot's suffix (_a or _b): the kernel command line, else the
+# bootconfig. Anything else is no answer.
+slot_suffix() {
+  s=$(tr ' ' '\n' < "$cmdline" 2>/dev/null | sed -n 's/^androidboot\.slot_suffix=//p' | sed -n 1p)
+  [ -n "$s" ] || s=$(sed -n 's/^androidboot\.slot_suffix *= *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "$bootconfig" 2>/dev/null | sed -n 1p)
+  case $s in _a|_b) echo "$s" ;; esac
+}
+
+# The kernel's name of the partition called $1, or nothing.
+part_by_name() {
+  for s in "$block"/*; do
+    [ -r "$s/uevent" ] || continue
+    if grep -c "^PARTNAME=$1\$" "$s/uevent" >/dev/null 2>&1; then
+      echo "${s##*/}"
+      return 0
+    fi
+  done
+  return 0
+}
+
+# 1. The directory, the maps, the path.
+mkdir -p "$farm"
+maps=0
+for d in "$lib" "$lib/updates"; do
+  for f in "$d"/*.jsn; do
+    [ -f "$f" ] || continue
+    ln -sfn "$f" "$farm/${f##*/}"
+    maps=$((maps + 1))
+  done
+done
+printf '%s' "$farm" > "$param" || die "cannot set $param"
+log "firmware path $farm ($maps protection-domain maps)"
+
+# 2. The modem partition of the running slot, read-only.
+slot=$(slot_suffix)
+[ -n "$slot" ] || die "no slot suffix on the kernel command line: not mounting a modem partition"
+dev=
+# The UFS driver is built in, so the partition is normally there already.
+for _ in $(seq 1 "${REDFIN_WAIT:-30}"); do
+  dev=$(part_by_name "modem$slot")
+  [ -z "$dev" ] || break
+  sleep 1
+done
+[ -n "$dev" ] || die "no modem$slot partition"
+[ "$(cat "$block/$dev/ro" 2>/dev/null)" = 1 ] || die "/dev/$dev (modem$slot) is not read-only: not mounting it"
+if [ -z "${REDFIN_SKIP_MOUNT:-}" ]; then
+  mkdir -p "$mnt"
+  mountpoint -q "$mnt" ||
+    mount -t vfat -o ro,nodev,nosuid,noexec,uid=0,gid=0,dmask=0022,fmask=0133,shortname=lower "/dev/$dev" "$mnt" ||
+    die "cannot mount /dev/$dev (modem$slot)"
+fi
+
+# 3. Its files, beside the maps. A name the partition has wins.
+[ -d "$mnt/image" ] || die "modem$slot has no image/ directory"
+n=0
+for f in "$mnt"/image/*; do
+  [ -e "$f" ] || continue
+  ln -sfn "$f" "$farm/${f##*/}"
+  n=$((n + 1))
+done
+[ -e "$farm/modem.mdt" ] || die "modem$slot has no image/modem.mdt"
+log "modem$slot (/dev/$dev) read-only on $mnt: $n entries"

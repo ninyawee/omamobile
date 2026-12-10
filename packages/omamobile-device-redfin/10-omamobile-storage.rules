@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+# Omamobile storage guard, continued in Arch. The initramfs marks every UFS
+# partition read-only except the allowlist, and removes the whole-disk node
+# of the main LUN (/dev/sda), so nothing can write across partitions. That
+# node must stay gone: nothing here creates it, and if anything else does,
+# it gets no permissions.
+SUBSYSTEM=="block", KERNEL=="sda", MODE="0000", ENV{UDISKS_IGNORE}="1"
+
+# Desktop tools leave every Android partition alone.
+SUBSYSTEM=="block", KERNEL=="sd[a-z]*", ENV{DEVTYPE}=="partition", ENV{PARTNAME}!="userdata", ENV{UDISKS_IGNORE}="1"
+
+# /dev/disk/by-partlabel for every partition, from the name the kernel
+# itself reports (PARTNAME in the uevent). udev's own rule
+# (60-persistent-storage.rules) takes the name from blkid's
+# ID_PART_ENTRY_NAME, and libblkid reads a partition's table entry by
+# opening the whole-disk node. With /dev/sda removed it finds no disk, sets
+# no ID_PART_ENTRY_* at all, and the partitions of the main LUN (boot_b,
+# modem_b, persist, userdata and the rest) got no link, while the other
+# LUNs' partitions (modemst1, fsg on sdf) did. The kernel's name needs no
+# disk node, and the link changes no permission: a read-only partition stays
+# read-only.
+SUBSYSTEM=="block", ACTION!="remove", KERNEL=="sd[a-z]*", ENV{DEVTYPE}=="partition", ENV{PARTNAME}=="?*", SYMLINK+="disk/by-partlabel/$env{PARTNAME}"

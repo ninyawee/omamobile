@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+# The modem's file system, as rmtfs serves it (rmtfs -r -P -o /var/lib/rmtfs:
+# read-only, every modem write stays in RAM). The four names are rmtfs's own;
+# each is a link to the partition of that name. Linux never writes them
+# (AGENTS.md section 1): rmtfs.service refuses to start unless every one
+# reads ro=1.
+d /var/lib/rmtfs 0755 root root -
+L+ /var/lib/rmtfs/modemst1 - - - - /dev/disk/by-partlabel/modemst1
+L+ /var/lib/rmtfs/modemst2 - - - - /dev/disk/by-partlabel/modemst2
+L+ /var/lib/rmtfs/fsg - - - - /dev/disk/by-partlabel/fsg
+L+ /var/lib/rmtfs/fsc - - - - /dev/disk/by-partlabel/fsc
+# Markers of this package's start scripts, and the saved clock
+d /var/lib/omamobile 0755 root root -

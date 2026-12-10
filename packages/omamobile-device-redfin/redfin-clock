@@ -1,0 +1,78 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# omamobile redfin-clock: carry wall-clock time across reboots.
+#
+# The Pixel 5 started a day behind on 2026-12-10: nothing sets the clock at
+# boot until a time-sync client has a network. TLS (pacman, the browser) and
+# package signatures fail when the clock is behind, so keep our own record:
+#
+#   save      (shutdown) the time now, and, when the RTC can be read, how far
+#             the RTC is from it. The PMIC's RTC keeps counting while the
+#             phone is off but Linux cannot set it, so its reading is only
+#             useful as a difference.
+#   restore   (boot) the latest of: the RTC's reading plus the saved
+#             difference (the right time even after hours switched off),
+#             the saved time, systemd-timesyncd's own last-sync stamp, and a
+#             fixed floor. Set only if that is later than the clock: this
+#             helper never steps the clock backwards.
+#
+# The RTC's answer is used only when it lands between the saved time and ten
+# years after it; an RTC that was reset reads far too early and is ignored.
+set -eu
+dir=${REDFIN_CLOCK_DIR:-/var/lib/omamobile}
+epoch_file=$dir/redfin-epoch
+offset_file=$dir/redfin-rtc-offset
+rtc=${REDFIN_RTC:-/sys/class/rtc/rtc0/since_epoch}
+timesync_clock=${REDFIN_TIMESYNC_CLOCK:-/var/lib/systemd/timesync/clock}
+# 2026-12-01T00:00:00Z: no boot of this package is earlier
+floor_epoch=1796083200
+# 2026-01-01T00:00:00Z: a clock earlier than this is not worth saving
+sane_epoch=1767225600
+
+number() { case ${1:-} in ''|*[!0-9-]*|-|*?-*) return 1 ;; esac; }
+now() { if [ -n "${REDFIN_CLOCK_NOW:-}" ]; then echo "$REDFIN_CLOCK_NOW"; else date +%s; fi; }
+rtc_now() { v=$(cat "$rtc" 2>/dev/null || true); number "$v" && echo "$v"; return 0; }
+
+case "${1:-}" in
+save)
+  t=$(now)
+  [ "$t" -gt "$sane_epoch" ] || exit 0
+  mkdir -p "$dir"
+  printf '%s\n' "$t" > "$epoch_file"
+  r=$(rtc_now)
+  if [ -n "$r" ]; then
+    printf '%s\n' $((t - r)) > "$offset_file"
+  else
+    rm -f "$offset_file"
+  fi
+  ;;
+restore)
+  saved=0
+  if [ -r "$epoch_file" ]; then
+    v=$(cat "$epoch_file")
+    number "$v" && [ "$v" -gt 0 ] && saved=$v
+  fi
+  want=$saved
+  if [ -e "$timesync_clock" ]; then
+    v=$(stat -c %Y "$timesync_clock" 2>/dev/null || echo 0)
+    number "$v" && [ "$v" -gt "$want" ] && want=$v
+  fi
+  r=$(rtc_now)
+  if [ -n "$r" ] && [ "$saved" -gt "$sane_epoch" ] && [ -r "$offset_file" ]; then
+    o=$(cat "$offset_file")
+    if number "$o"; then
+      v=$((r + o))
+      # 315360000 s: ten years
+      [ "$v" -ge "$saved" ] && [ "$v" -le $((saved + 315360000)) ] && [ "$v" -gt "$want" ] && want=$v
+    fi
+  fi
+  [ "$want" -gt "$floor_epoch" ] || want=$floor_epoch
+  if [ "$(now)" -lt "$want" ]; then
+    if [ -n "${REDFIN_CLOCK_DRY_RUN:-}" ]; then echo "set $want"; else date -u -s "@$want" >/dev/null; fi
+  fi
+  ;;
+*)
+  echo "usage: $0 {save|restore}" >&2
+  exit 1
+  ;;
+esac

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# Pixel 5: the modem firmware partition of the running slot, mounted
+# read-only, and one firmware directory for the kernel, pd-mapper and
+# tqftpserv (see the script).
+[Unit]
+Description=Omamobile: Pixel 5 modem firmware partition (read-only) and firmware path
+After=systemd-tmpfiles-setup.service
+Before=pd-mapper.service tqftpserv.service omamobile-redfin-modem.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omamobile/redfin-firmware
+
+[Install]
+WantedBy=multi-user.target

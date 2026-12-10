@@ -1,9 +1,312 @@
-#!/bin/sh
+#!/bin/bash
 # SPDX-License-Identifier: MIT
-set -eu
+# omamobile-device-redfin: the package's files say what the README says, and
+# the three scripts do what their headers say, against a made-up /sys.
+set -euo pipefail
 cd "$(dirname "$0")/.."
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "ok $*"; }
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+
+# --- what 0.1.0 shipped ---
 grep -qx 'Name=usb0' 20-usb-gadget.network
 grep -qx 'KeepConfiguration=yes' 20-usb-gadget.network
 grep -qx 'unmanaged-devices=interface-name:usb0' 10-omamobile-usb.conf
-grep -c '^Server = ' omamobile-mirrorlist | grep -qx 1
+[[ $(grep -c '^Server = ' omamobile-mirrorlist) == 1 ]]
+pass "USB networking and the mirrorlist"
+
+# --- the PKGBUILD ---
+bash -n PKGBUILD
+bash -n omamobile-device-redfin.install
+deps=$(sed -n 's/^depends=(\(.*\))$/\1/p' PKGBUILD)
+for d in qrtr rmtfs tqftpserv pd-mapper mesa vulkan-freedreno; do
+  [[ " $deps " == *" $d "* ]] || fail "depends lacks $d"
+done
+grep -q '^install=omamobile-device-redfin.install$' PKGBUILD || fail "the install script is not named"
+# Every file the PKGBUILD installs from this folder exists, and every unit
+# it enables is one it installs or one a dependency ships
+while read -r f; do
+  [[ -e $f ]] || fail "the PKGBUILD installs $f, which is not here"
+done < <(grep -o '\$startdir/[A-Za-z0-9._/-]*' PKGBUILD | sed 's|^\$startdir/||' | sort -u)
+for u in rmtfs tqftpserv pd-mapper; do
+  grep -q "ln -s ../$u.service \"\$wants/$u.service\"" PKGBUILD || fail "$u.service is not enabled"
+  [[ -f ../$u/$u.service ]] || fail "packages/$u ships no $u.service"
+done
+for u in omamobile-redfin-firmware omamobile-redfin-modem; do
+  grep -q "ln -s ../$u.service \"\$wants/$u.service\"" PKGBUILD || fail "$u.service is not enabled"
+done
+grep -q 'ln -s ../omamobile-redfin-clock.service "$sysinit_wants/omamobile-redfin-clock.service"' PKGBUILD ||
+  fail "the clock unit is not in sysinit.target.wants"
+pass "the PKGBUILD: dependencies, files, enabled units"
+
+# --- reboot-to: the reference phone's source, unchanged ---
+if [[ -f ../omamobile-device-cheetah/src/reboot-to.c ]]; then
+  cmp -s src/reboot-to.c ../omamobile-device-cheetah/src/reboot-to.c ||
+    fail "src/reboot-to.c differs from packages/omamobile-device-cheetah/src/reboot-to.c"
+fi
+if command -v "${CC:-cc}" >/dev/null 2>&1; then
+  "${CC:-cc}" -O2 -Wall -Wextra -Werror -o "$t/reboot-to" src/reboot-to.c
+  [[ $("$t/reboot-to" --help) == usage:* ]] || fail "reboot-to --help prints no usage"
+  rc=0; "$t/reboot-to" --bogus >/dev/null || rc=$?
+  ((rc == 2)) || fail "reboot-to with an unknown option exits $rc, not 2"
+  pass "reboot-to builds; an option reboots nothing"
+else
+  pass "reboot-to matches the reference source (no C compiler here: not built)"
+fi
+
+# --- the watchdog ---
+grep -qx '\[Manager\]' 10-redfin-watchdog.conf
+grep -qx 'RuntimeWatchdogSec=30s' 10-redfin-watchdog.conf
+pass "the watchdog drop-in"
+
+# --- the storage rules ---
+r=10-omamobile-storage.rules
+grep -qx 'SUBSYSTEM=="block", KERNEL=="sda", MODE="0000", ENV{UDISKS_IGNORE}="1"' $r ||
+  fail "the whole-disk node of the main LUN is not locked"
+grep -q 'ENV{PARTNAME}=="?\*", SYMLINK+="disk/by-partlabel/\$env{PARTNAME}"' $r ||
+  fail "no by-partlabel link from the kernel's PARTNAME"
+# The guard is never weakened: nothing makes a node, changes who may open a
+# partition, or runs a program
+! grep -v '^#' $r | grep -E 'RUN|PROGRAM|IMPORT|OWNER|GROUP|mknod|setrw' || fail "the storage rules do more than name and hide"
+[[ $(grep -v '^#' $r | grep -c 'MODE=') == 1 ]] || fail "a MODE on something other than the whole-disk node"
+if command -v udevadm >/dev/null 2>&1 && udevadm verify --help >/dev/null 2>&1; then
+  udevadm verify --no-style "$PWD/$r" >/dev/null 2>"$t/udev.err" || { cat "$t/udev.err" >&2; fail "udevadm verify rejects $r"; }
+  pass "the storage rules (udevadm verify too)"
+else
+  pass "the storage rules (no udevadm verify here)"
+fi
+
+# --- rmtfs: the links, and waiting for the partitions ---
+for p in modemst1 modemst2 fsg fsc; do
+  grep -qx "L+ /var/lib/rmtfs/$p - - - - /dev/disk/by-partlabel/$p" omamobile-redfin.tmpfiles ||
+    fail "no rmtfs link for $p"
+  grep -q "^Requires=.*dev-disk-by\\\\x2dpartlabel-$p\\.device" 10-redfin-rmtfs.conf ||
+    fail "rmtfs does not require the $p device"
+  grep -q "^After=.*dev-disk-by\\\\x2dpartlabel-$p\\.device" 10-redfin-rmtfs.conf ||
+    fail "rmtfs is not ordered after the $p device"
+done
+[[ $(grep -c '^L' omamobile-redfin.tmpfiles) == 4 ]] || fail "a link beyond rmtfs's four"
+# The modem's NV partitions are served read-only, by the shared unit
+grep -q -- 'rmtfs -r ' ../rmtfs/rmtfs.service || fail "packages/rmtfs no longer runs rmtfs read-only"
+if command -v systemd-escape >/dev/null 2>&1; then
+  [[ $(systemd-escape -p --suffix=device /dev/disk/by-partlabel/modemst1) == 'dev-disk-by\x2dpartlabel-modemst1.device' ]] ||
+    fail "the device unit names are not systemd's"
+fi
+pass "rmtfs's links and its wait for the four partitions"
+
+# --- the units ---
+m=omamobile-redfin-modem.service
+grep -q '^Requires=.*omamobile-redfin-firmware.service' $m || fail "the modem does not require the firmware unit"
+grep -q '^Requires=.*rmtfs.service' $m || fail "the modem does not require rmtfs"
+for u in omamobile-redfin-firmware rmtfs tqftpserv pd-mapper; do
+  grep -q "^After=.*$u.service" $m || fail "the modem is not ordered after $u"
+done
+grep -qx 'Type=oneshot' $m
+! grep -Eq '^Restart=|sleep' $m || fail "the modem unit restarts or sleeps"
+! grep -q 'systemd-udev-settle' ./*.service ./*.conf || fail "a unit waits on systemd-udev-settle"
+grep -qx 'After=omamobile-redfin-firmware.service' 10-redfin-firmware-path.conf
+grep -q 'redfin-clock restore' omamobile-redfin-clock.service
+grep -q 'redfin-clock save' omamobile-redfin-clock.service
+grep -qx 'DefaultDependencies=no' omamobile-redfin-clock.service
+grep -q '^Before=.*time-sync.target' omamobile-redfin-clock.service
+if command -v systemd-analyze >/dev/null 2>&1; then
+  # Syntax only: the programs and the other packages' units are not on this machine
+  mkdir "$t/units"
+  cp ./*.service "$t/units/"
+  for u in "$t"/units/*.service; do
+    SYSTEMD_LOG_LEVEL=err systemd-analyze verify --man=no "$u" 2>&1 |
+      grep -Ev 'is not executable|No such file|not found|Failed to load|Cannot add dependency|Failed to create|ordering cycle|Found dependency|Job .* deleted' >"$t/verify.out" || true
+    [[ ! -s $t/verify.out ]] || { cat "$t/verify.out" >&2; fail "systemd-analyze verify: ${u##*/}"; }
+  done
+fi
+pass "the units: order, no restart, no fixed delay"
+
+# --- the scripts parse ---
+for s in redfin-firmware redfin-modem-start redfin-clock; do
+  [[ -x $s ]] || fail "$s is not executable"
+  sh -n "$s"
+done
+pass "the scripts parse"
+
+# --- redfin-firmware against a made-up /sys ---
+fw() { # fw DIR [VAR=VALUE...]: run it there
+  local d=$1; shift
+  env REDFIN_SYS_BLOCK="$d/block" REDFIN_MODEM_MNT="$d/mnt" REDFIN_FW_DIR="$d/farm" \
+    REDFIN_FW_PARAM="$d/param" REDFIN_FW_LIB="$d/lib" REDFIN_CMDLINE="$d/cmdline" \
+    REDFIN_BOOTCONFIG="$d/bootconfig" REDFIN_SKIP_MOUNT=1 REDFIN_WAIT=1 "$@" ./redfin-firmware
+}
+mkfw() { # a phone on slot B with both modem partitions and staged maps
+  local d=$1
+  mkdir -p "$d"/block/{sda4,sda5,sda9} "$d"/mnt/image/modem_pr "$d"/lib/updates/qca
+  printf 'DEVTYPE=partition\nPARTNAME=modem_a\n' >"$d/block/sda4/uevent"; echo 1 >"$d/block/sda4/ro"
+  printf 'DEVTYPE=partition\nPARTNAME=modem_b\n' >"$d/block/sda5/uevent"; echo 1 >"$d/block/sda5/ro"
+  printf 'DEVTYPE=partition\nPARTNAME=userdata\n' >"$d/block/sda9/uevent"; echo 0 >"$d/block/sda9/ro"
+  : >"$d/mnt/image/modem.mdt"; : >"$d/mnt/image/modem.b00"; : >"$d/mnt/image/modemr.jsn"
+  : >"$d/lib/updates/adspr.jsn"; : >"$d/lib/updates/modemuw.jsn"; : >"$d/lib/updates/a620_zap.mdt"
+  : >"$d/lib/old.jsn"
+  echo 'console=null androidboot.slot_suffix=_b quiet' >"$d/cmdline"
+  : >"$d/param"
+}
+mkfw "$t/fw1"
+fw "$t/fw1" >"$t/fw1.out" || { cat "$t/fw1.out"; fail "redfin-firmware failed on a good phone"; }
+[[ $(cat "$t/fw1/param") == "$t/fw1/farm" ]] || fail "firmware_class.path is not the link directory"
+for f in modem.mdt modem.b00 modemr.jsn modem_pr adspr.jsn modemuw.jsn old.jsn; do
+  [[ -e $t/fw1/farm/$f ]] || fail "the link directory lacks $f"
+done
+[[ ! -e $t/fw1/farm/a620_zap.mdt ]] || fail "a kernel-only file was linked (the kernel reads updates/ itself)"
+[[ $(readlink "$t/fw1/farm/modem.mdt") == "$t/fw1/mnt/image/modem.mdt" ]] || fail "modem.mdt is not the partition's"
+grep -q 'modem_b (/dev/sda5) read-only' "$t/fw1.out" || fail "the wrong partition for slot B: $(cat "$t/fw1.out")"
+fw "$t/fw1" >/dev/null || fail "a second run fails"
+pass "redfin-firmware: slot B's partition, the maps, the path; twice"
+
+mkfw "$t/fw2"; echo 0 >"$t/fw2/block/sda5/ro"
+! fw "$t/fw2" >/dev/null 2>"$t/fw2.err" || fail "a writable modem partition was accepted"
+grep -q 'not read-only' "$t/fw2.err" || fail "no reason for refusing a writable partition"
+[[ $(cat "$t/fw2/param") == "$t/fw2/farm" && -e $t/fw2/farm/adspr.jsn ]] || fail "the maps and the path were not set before the refusal"
+[[ ! -e $t/fw2/farm/modem.mdt ]] || fail "a refused partition's files were linked"
+pass "redfin-firmware: a writable modem partition is refused, the maps stay"
+
+mkfw "$t/fw3"; echo 'console=null' >"$t/fw3/cmdline"
+! fw "$t/fw3" >/dev/null 2>"$t/fw3.err" || fail "no slot suffix was accepted"
+echo 'androidboot.slot_suffix = "_a"' >"$t/fw3/bootconfig"
+fw "$t/fw3" >"$t/fw3.out" || fail "the bootconfig's slot suffix was not read"
+grep -q 'modem_a (/dev/sda4)' "$t/fw3.out" || fail "the wrong partition for slot A"
+echo 'androidboot.slot_suffix=_c' >"$t/fw3/cmdline"; rm "$t/fw3/bootconfig"
+! fw "$t/fw3" >/dev/null 2>&1 || fail "a slot suffix that is neither _a nor _b was accepted"
+pass "redfin-firmware: the slot from the command line or the bootconfig, else nothing"
+
+mkfw "$t/fw4"; rm "$t/fw4/mnt/image/modem.mdt"
+! fw "$t/fw4" >/dev/null 2>&1 || fail "a partition without modem.mdt was accepted"
+pass "redfin-firmware: no modem.mdt, no success"
+
+# --- redfin-modem-start against a made-up /sys ---
+# rmtfs's links must lead to block devices: use any this machine has (the
+# script only tests -b and reads the made-up ro file of that name)
+blk=$(find /dev -maxdepth 1 -type b 2>/dev/null | sort | sed -n 1p)
+mkmodem() { # a phone ready for the modem's start
+  local d=$1 p
+  mkdir -p "$d"/rproc/remoteproc0 "$d"/rproc/remoteproc1 "$d"/block "$d"/state "$d"/rmtfs "$d"/fw
+  echo adsp >"$d/rproc/remoteproc0/name"; echo running >"$d/rproc/remoteproc0/state"
+  echo modem >"$d/rproc/remoteproc1/name"; echo offline >"$d/rproc/remoteproc1/state"
+  echo enabled >"$d/rproc/remoteproc1/recovery"
+  : >"$d/fw/modem.mdt"; printf '%s' "$d/fw" >"$d/param"
+  if [[ -n $blk ]]; then
+    mkdir -p "$d/block/${blk##*/}"; echo 1 >"$d/block/${blk##*/}/ro"
+    for p in modemst1 modemst2 fsg fsc; do ln -s "$blk" "$d/rmtfs/$p"; done
+  fi
+  cat >"$d/lookup" <<'LOOKUP'
+#!/bin/sh
+echo "  Service Version Instance Node  Port"
+for s in $(cat "$(dirname "$0")/services"); do echo "       $s       1        0    1     1 x"; done
+LOOKUP
+  chmod +x "$d/lookup"
+  echo "14 64 4096 69" >"$d/services"
+}
+modem() { # modem DIR [ARG...]
+  local d=$1; shift
+  env REDFIN_RPROC_DIR="$d/rproc" REDFIN_SYS_BLOCK="$d/block" REDFIN_STATE_DIR="$d/state" \
+    REDFIN_RMTFS_DIR="$d/rmtfs" REDFIN_FW_PARAM="$d/param" REDFIN_QRTR_LOOKUP="$d/lookup" \
+    REDFIN_QRTR_WAIT=2 REDFIN_RPROC_WAIT=1 REDFIN_SETTLE=2 ./redfin-modem-start "$@"
+}
+state() { cat "$1/rproc/remoteproc1/state"; }
+
+mkmodem "$t/m1"; echo earlier >"$t/m1/state/redfin-modem-bringup-started"
+modem "$t/m1" >"$t/m1.out" || fail "a boot after a hung start must not fail the unit"
+[[ $(state "$t/m1") == offline ]] || fail "the modem was started over a hang marker"
+grep -q -- '--retry' "$t/m1.out" || fail "the hang marker's message names no way back"
+pass "redfin-modem-start: a hang marker keeps the modem off"
+
+mkmodem "$t/m2"; rm -f "$t/m2/rmtfs/fsg"
+! modem "$t/m2" >"$t/m2.out" || fail "the modem was started without rmtfs's fsg"
+[[ $(state "$t/m2") == offline ]] || fail "the modem was started without rmtfs's fsg"
+[[ ! -e $t/m2/state/redfin-modem-bringup-started ]] || fail "a refused start left a marker"
+pass "redfin-modem-start: a missing rmtfs link, no start"
+
+if [[ -n $blk ]]; then
+  mkmodem "$t/m3"; echo 0 >"$t/m3/block/${blk##*/}/ro"
+  ! modem "$t/m3" >"$t/m3.out" || fail "the modem was started over a writable NV partition"
+  [[ $(state "$t/m3") == offline ]] || fail "the modem was started over a writable NV partition"
+  grep -q 'not read-only' "$t/m3.out" || fail "no reason for refusing a writable NV partition"
+  pass "redfin-modem-start: a writable NV partition, no start"
+
+  mkmodem "$t/m4"; echo "64 4096" >"$t/m4/services"
+  ! modem "$t/m4" >"$t/m4.out" || fail "the modem was started without rmtfs on QRTR"
+  [[ $(state "$t/m4") == offline ]] || fail "the modem was started without rmtfs on QRTR"
+  grep -q 'missing after 2 s: 14 ' "$t/m4.out" || fail "the missing service is not named: $(cat "$t/m4.out")"
+  # 140 and 6400 are not 14 and 64
+  echo "140 6400 4096" >"$t/m4/services"
+  ! modem "$t/m4" >/dev/null || fail "service 140 was taken for 14"
+  pass "redfin-modem-start: rmtfs not on QRTR, no start"
+
+  mkmodem "$t/m5"; rm "$t/m5/fw/modem.mdt"
+  ! modem "$t/m5" >/dev/null || fail "the modem was started without modem.mdt"
+  [[ $(state "$t/m5") == offline ]] || fail "the modem was started without modem.mdt"
+  pass "redfin-modem-start: no modem.mdt, no start"
+
+  # A good start: the made-up kernel answers "start" with "running", and the
+  # recovery setting is off while it starts and back afterwards
+  mkmodem "$t/m6"
+  ( for _ in $(seq 100); do
+      [[ $(state "$t/m6") == start ]] && { cp "$t/m6/rproc/remoteproc1/recovery" "$t/m6/recovery-at-start"; echo running >"$t/m6/rproc/remoteproc1/state"; exit 0; }
+      sleep 0.1
+    done ) &
+  modem "$t/m6" >"$t/m6.out" || { cat "$t/m6.out"; fail "a good start failed"; }
+  wait
+  [[ $(state "$t/m6") == running ]] || fail "the modem is not running after a good start"
+  [[ $(cat "$t/m6/recovery-at-start") == disabled ]] || fail "crash recovery was on during the start"
+  [[ $(cat "$t/m6/rproc/remoteproc1/recovery") == enabled ]] || fail "crash recovery was not put back"
+  [[ ! -e $t/m6/state/redfin-modem-bringup-started ]] || fail "a finished start left its marker"
+  modem "$t/m6" | grep -c 'already running' >/dev/null || fail "a second run does not see the running modem"
+  pass "redfin-modem-start: a good start, recovery off during it and back after"
+
+  # A modem that crashes after its start is left down: recovery stays off
+  mkmodem "$t/m7"
+  ( for _ in $(seq 100); do
+      [[ $(state "$t/m7") == start ]] && { echo running >"$t/m7/rproc/remoteproc1/state"; sleep 1.2; echo crashed >"$t/m7/rproc/remoteproc1/state"; exit 0; }
+      sleep 0.1
+    done ) &
+  ! modem "$t/m7" >"$t/m7.out" || fail "a crashed start reported success"
+  wait
+  [[ $(cat "$t/m7/rproc/remoteproc1/recovery") == disabled ]] || fail "crash recovery was turned back on for a crashed modem"
+  [[ ! -e $t/m7/state/redfin-modem-bringup-started ]] || fail "a crash (not a hang) left the hang marker"
+  grep -q 'not restarted' "$t/m7.out" || fail "the crash message does not say the modem stays down"
+  pass "redfin-modem-start: a modem that crashes is not restarted"
+else
+  pass "redfin-modem-start: no block device on this machine, the start cases are skipped"
+fi
+
+# --- redfin-clock ---
+clock() { # clock DIR NOW ARG
+  env REDFIN_CLOCK_DIR="$1/c" REDFIN_RTC="$1/rtc" REDFIN_TIMESYNC_CLOCK="$1/timesync" \
+    REDFIN_CLOCK_NOW="$2" REDFIN_CLOCK_DRY_RUN=1 ./redfin-clock "$3"
+}
+! ./redfin-clock bogus 2>/dev/null || fail "redfin-clock accepts an unknown word"
+mkdir -p "$t/c1"
+# Saved at 1800000000 with the RTC reading 5000; next boot the RTC reads
+# 5000 + 7200 (two hours off) and the kernel's clock starts from the RTC
+echo 5000 >"$t/c1/rtc"
+clock "$t/c1" 1800000000 save
+[[ $(cat "$t/c1/c/redfin-epoch") == 1800000000 && $(cat "$t/c1/c/redfin-rtc-offset") == 1799995000 ]] || fail "save wrote the wrong time or difference"
+echo 12200 >"$t/c1/rtc"
+[[ $(clock "$t/c1" 12200 restore) == "set 1800007200" ]] || fail "restore ignores the RTC's two hours"
+# An RTC that was reset reads earlier than at the save: the saved time alone
+echo 100 >"$t/c1/rtc"
+[[ $(clock "$t/c1" 100 restore) == "set 1800000000" ]] || fail "a reset RTC was believed"
+# No RTC at all: the saved time
+rm "$t/c1/rtc"
+[[ $(clock "$t/c1" 100 restore) == "set 1800000000" ]] || fail "without an RTC the saved time is not restored"
+# Never backwards
+[[ -z $(clock "$t/c1" 1800000500 restore) ]] || fail "restore stepped the clock backwards"
+# timesyncd's stamp, when later than the save
+touch -d @1800003000 "$t/c1/timesync"
+[[ $(clock "$t/c1" 100 restore) == "set 1800003000" ]] || fail "timesyncd's later stamp is ignored"
+# Nothing saved: the floor, and garbage in the files is not a time
+mkdir -p "$t/c2/c"; echo 'not a number' >"$t/c2/c/redfin-epoch"; echo '1;reboot' >"$t/c2/c/redfin-rtc-offset"; echo 77 >"$t/c2/rtc"
+[[ $(clock "$t/c2" 100 restore) == "set 1796083200" ]] || fail "no floor without a saved time"
+# A clock from before 2026 is not saved
+clock "$t/c2" 1000 save
+[[ $(cat "$t/c2/c/redfin-epoch") == 'not a number' ]] || fail "a 1970 clock was saved"
+pass "redfin-clock: forwards only, the RTC's difference when it is believable"
+
 echo ok redfin

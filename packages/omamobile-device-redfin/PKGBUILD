@@ -2,14 +2,30 @@
 pkgname=omamobile-device-redfin
 pkgver=$(cat "${startdir:-.}/version")
 pkgrel=1
-pkgdesc="Omamobile support for the Google Pixel 5 (redfin): USB networking and sshd"
+pkgdesc="Omamobile support for the Google Pixel 5 (redfin): storage rules, modem and Wi-Fi start, firmware path, watchdog, clock, reboot-to, USB networking and sshd"
 arch=(aarch64)
 url="https://github.com/derekross/omamobile"
 license=(MIT)
-depends=(systemd openssh)
+# qrtr, rmtfs, tqftpserv, pd-mapper: the modem's userspace, and Wi-Fi runs
+# inside the modem. mesa and vulkan-freedreno: the Adreno 620's GL and
+# Vulkan drivers ([omamobile]'s Mesa from 1:26.2.4-1.5 builds freedreno).
+depends=(bash systemd openssh util-linux qrtr rmtfs tqftpserv pd-mapper mesa vulkan-freedreno)
+makedepends=(gcc)
 backup=(etc/pacman.d/omamobile-mirrorlist)
+install=omamobile-device-redfin.install
+
+build() {
+  # The same file as packages/omamobile-device-cheetah/src/reboot-to.c
+  # (test/all compares them): the build sees this folder only.
+  gcc ${CFLAGS:--O2} -Wall -Wextra -o "$srcdir/reboot-to" "$startdir/src/reboot-to.c" ${LDFLAGS:-}
+}
+
+check() {
+  "$startdir/test/all"
+}
 
 package() {
+  install -Dm755 "$srcdir/reboot-to" "$pkgdir/usr/bin/reboot-to"
   install -Dm644 "$startdir/20-usb-gadget.network" \
     "$pkgdir/usr/lib/systemd/network/20-usb-gadget.network"
   install -Dm644 "$startdir/10-omamobile-usb.conf" \
@@ -20,10 +36,48 @@ package() {
     "$pkgdir/usr/lib/sysusers.d/sshd.conf"
   install -Dm644 "$startdir/omamobile-mirrorlist" \
     "$pkgdir/etc/pacman.d/omamobile-mirrorlist"
+  # The storage guard in Arch, and /dev/disk/by-partlabel for the main LUN
+  install -Dm644 "$startdir/10-omamobile-storage.rules" \
+    "$pkgdir/usr/lib/udev/rules.d/10-omamobile-storage.rules"
+  # A wedged userspace restarts the phone
+  install -Dm644 "$startdir/10-redfin-watchdog.conf" \
+    "$pkgdir/usr/lib/systemd/system.conf.d/10-redfin-watchdog.conf"
+  # rmtfs's four partition links, and the state directory
+  install -Dm644 "$startdir/omamobile-redfin.tmpfiles" \
+    "$pkgdir/usr/lib/tmpfiles.d/omamobile-redfin.conf"
+  # The modem's firmware partition and the firmware path; then the modem
+  install -Dm755 "$startdir/redfin-firmware" \
+    "$pkgdir/usr/lib/omamobile/redfin-firmware"
+  install -Dm755 "$startdir/redfin-modem-start" \
+    "$pkgdir/usr/lib/omamobile/redfin-modem-start"
+  install -Dm644 "$startdir/omamobile-redfin-firmware.service" \
+    "$pkgdir/usr/lib/systemd/system/omamobile-redfin-firmware.service"
+  install -Dm644 "$startdir/omamobile-redfin-modem.service" \
+    "$pkgdir/usr/lib/systemd/system/omamobile-redfin-modem.service"
+  install -Dm644 "$startdir/10-redfin-rmtfs.conf" \
+    "$pkgdir/usr/lib/systemd/system/rmtfs.service.d/10-redfin.conf"
+  install -Dm644 "$startdir/10-redfin-firmware-path.conf" \
+    "$pkgdir/usr/lib/systemd/system/pd-mapper.service.d/10-redfin.conf"
+  install -Dm644 "$startdir/10-redfin-firmware-path.conf" \
+    "$pkgdir/usr/lib/systemd/system/tqftpserv.service.d/10-redfin.conf"
+  # The wall clock across reboots
+  install -Dm755 "$startdir/redfin-clock" \
+    "$pkgdir/usr/lib/omamobile/redfin-clock"
+  install -Dm644 "$startdir/omamobile-redfin-clock.service" \
+    "$pkgdir/usr/lib/systemd/system/omamobile-redfin-clock.service"
+  install -Dm644 "$startdir/README.md" \
+    "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 "$startdir/LICENSE" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   local wants="$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
-  install -d "$wants"
+  local sysinit_wants="$pkgdir/usr/lib/systemd/system/sysinit.target.wants"
+  install -d "$wants" "$sysinit_wants"
   ln -s ../systemd-networkd.service "$wants/systemd-networkd.service"
   ln -s ../sshd.service "$wants/sshd.service"
+  ln -s ../rmtfs.service "$wants/rmtfs.service"
+  ln -s ../tqftpserv.service "$wants/tqftpserv.service"
+  ln -s ../pd-mapper.service "$wants/pd-mapper.service"
+  ln -s ../omamobile-redfin-firmware.service "$wants/omamobile-redfin-firmware.service"
+  ln -s ../omamobile-redfin-modem.service "$wants/omamobile-redfin-modem.service"
+  ln -s ../omamobile-redfin-clock.service "$sysinit_wants/omamobile-redfin-clock.service"
 }
