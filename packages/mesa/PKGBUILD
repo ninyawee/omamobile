@@ -2,7 +2,8 @@
 #
 # Omamobile build of Mesa for the Pixel 7 Pro (Mali-G710 on Panthor)
 # and the Pixel 6 and 6 Pro (Mali-G78 on Panfrost), plus Pixel 9a
-# (Mali-G715 on Panthor).
+# (Mali-G715 on Panthor), and for the Qualcomm phones' Adreno GPUs
+# (freedreno and Turnip on the msm kernel driver).
 #
 # Derived from Arch Linux's mesa PKGBUILD, tag 1-26.2.4-1
 # (https://gitlab.archlinux.org/archlinux/packaging/packages/mesa, 0BSD),
@@ -24,8 +25,14 @@
 #    so no Rust crates and a much shorter native build.
 #  - 0005-0010: upstream G715 model and complete v11 support backports.
 #    See README.md for pinned sources and validation limits.
-#  - pkgrel 1.4: makepkg only allows integer[.integer], so the Omamobile
-#    marker lives in the VERSION string (".omamobile4"), which shows up in
+#  - Adreno: Gallium freedreno and Vulkan freedreno (Turnip), unpatched,
+#    with the msm kernel interface only (Mesa's default freedreno-kmds).
+#    Turnip is its own split, vulkan-freedreno, under Arch's name for it,
+#    so only a Qualcomm phone's device package pulls it in. Without these
+#    a Qualcomm phone had no GL driver in [omamobile]'s Mesa and Hyprland
+#    stopped at eglInitialize (device/r8q/NOTES.md section 4C).
+#  - pkgrel 1.5: makepkg only allows integer[.integer], so the Omamobile
+#    marker lives in the VERSION string (".omamobile5"), which shows up in
 #    GL_VERSION and the libgallium file name.
 #
 # Maintainers of the original: Laurent Carlier, Felix Yan, Jan Alexander
@@ -35,14 +42,15 @@ pkgbase=mesa
 pkgname=(
   mesa
   vulkan-panfrost
+  vulkan-freedreno
   vulkan-mesa-implicit-layers
 )
 pkgver=26.2.4
 _pkgver=${pkgver/[a-z]/-&}
-pkgrel=1.4
-_omamobile=omamobile4
+pkgrel=1.5
+_omamobile=omamobile5
 epoch=1
-pkgdesc="Open-source OpenGL drivers (Omamobile: Mali-G710, Mali-G78, Mali-G715)"
+pkgdesc="Open-source OpenGL drivers (Omamobile: Mali-G710, Mali-G78, Mali-G715, Adreno)"
 url="https://www.mesa3d.org/"
 arch=(aarch64)
 license=("MIT AND BSD-3-Clause AND SGI-B-2.0")
@@ -165,7 +173,7 @@ build() {
     --optimization 2
     -D android-libbacktrace=disabled
     -D b_ndebug=true
-    -D gallium-drivers=panfrost,llvmpipe,softpipe,zink
+    -D gallium-drivers=panfrost,freedreno,llvmpipe,softpipe,zink
     -D gallium-extra-hud=true
     -D gallium-mediafoundation=disabled
     -D gallium-rusticl=false
@@ -177,7 +185,7 @@ build() {
     -D video-codecs=all
     # VA-API needs a desktop gallium driver (r600, radeonsi, nouveau, virgl)
     -D gallium-va=disabled
-    -D vulkan-drivers=panfrost
+    -D vulkan-drivers=panfrost,freedreno
     -D vulkan-layers=device-select,anti-lag
     -D vulkan-loader-rpath=
     -D vulkan-manifest-per-architecture=false
@@ -245,6 +253,9 @@ package_mesa() {
     _pick vkpfrost $libdir/libvulkan_panfrost.so
     _pick vkpfrost usr/share/vulkan/icd.d/panfrost_icd.json
 
+    _pick vkfdreno $libdir/libvulkan_freedreno.so
+    _pick vkfdreno usr/share/vulkan/icd.d/freedreno_icd.json
+
     _pick vkdevice $libdir/libVkLayer_MESA_anti_lag.so
     _pick vkdevice $libdir/libVkLayer_MESA_device_select.so
     _pick vkdevice usr/share/vulkan/implicit_layer.d
@@ -281,6 +292,35 @@ package_vulkan-panfrost() {
   provides=(vulkan-driver)
 
   mv vkpfrost/* "$pkgdir"
+
+  install -Dm644 mesa-$_pkgver/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+package_vulkan-freedreno() {
+  pkgdesc="Open-source Vulkan driver for Adreno GPUs (Omamobile: Turnip on msm)"
+  depends=(
+    expat
+    glibc
+    libdisplay-info
+    libdrm
+    libgcc
+    libstdc++
+    libx11
+    libxcb
+    libxshmfence
+    spirv-tools
+    systemd-libs
+    vulkan-icd-loader
+    vulkan-mesa-implicit-layers
+    wayland
+    xcb-util-keysyms
+    zlib
+    zstd
+  )
+  optdepends=("vulkan-mesa-layers: additional vulkan layers")
+  provides=(vulkan-driver)
+
+  mv vkfdreno/* "$pkgdir"
 
   install -Dm644 mesa-$_pkgver/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
 }
