@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+cd "$(dirname "$0")/.."
+grep -qx 'Name=usb0' 20-usb-gadget.network
+grep -qx 'KeepConfiguration=yes' 20-usb-gadget.network
+grep -qx 'unmanaged-devices=interface-name:usb0' 10-omamobile-usb.conf
+grep -c '^Server = ' omamobile-mirrorlist | grep -qx 1
+echo ok redfin

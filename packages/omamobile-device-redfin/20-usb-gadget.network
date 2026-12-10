@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+# The initramfs brings up the CDC NCM gadget as 172.16.42.1. This keeps that
+# address on usb0 after switch_root. The laptop is 172.16.42.2.
+#
+# The root may be a network block device served over this link, so
+# networkd must never drop what the initramfs configured, also not when it
+# stops at shutdown (KeepConfiguration=yes). Wi-Fi (metric 600) still wins
+# the default route over the laptop.
+[Match]
+Name=usb0
+
+[Network]
+Address=172.16.42.1/24
+DNS=1.1.1.1
+ConfigureWithoutCarrier=yes
+KeepConfiguration=yes
+
+[Route]
+Gateway=172.16.42.2
+Metric=2000
