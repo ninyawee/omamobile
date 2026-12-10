@@ -20,9 +20,12 @@ pass "USB networking and the mirrorlist"
 bash -n PKGBUILD
 bash -n omamobile-device-redfin.install
 deps=$(sed -n 's/^depends=(\(.*\))$/\1/p' PKGBUILD)
-for d in qrtr rmtfs tqftpserv pd-mapper mesa vulkan-freedreno; do
+for d in qrtr rmtfs tqftpserv pd-mapper mesa vulkan-freedreno alsa-utils bluez-utils; do
   [[ " $deps " == *" $d "* ]] || fail "depends lacks $d"
 done
+# A modem stack comes with the image's board packages, never as a device
+# package's dependency
+[[ " $deps " != *" modemmanager "* ]] || fail "modemmanager is a hard dependency"
 grep -q '^install=omamobile-device-redfin.install$' PKGBUILD || fail "the install script is not named"
 # Every file the PKGBUILD installs from this folder exists, and every unit
 # it enables is one it installs or one a dependency ships
@@ -33,9 +36,10 @@ for u in rmtfs tqftpserv pd-mapper; do
   grep -q "ln -s ../$u.service \"\$wants/$u.service\"" PKGBUILD || fail "$u.service is not enabled"
   [[ -f ../$u/$u.service ]] || fail "packages/$u ships no $u.service"
 done
-for u in omamobile-redfin-firmware omamobile-redfin-modem; do
+for u in omamobile-redfin-firmware omamobile-redfin-modem omamobile-redfin-audio omamobile-redfin-bt-addr omamobile-redfin-charge-watch; do
   grep -q "ln -s ../$u.service \"\$wants/$u.service\"" PKGBUILD || fail "$u.service is not enabled"
 done
+! grep -q 'ln -s ../omamobile-redfin-adsp.service' PKGBUILD || fail "the ADSP unit is enabled (the kernel boots the ADSP)"
 grep -q 'ln -s ../omamobile-redfin-clock.service "$sysinit_wants/omamobile-redfin-clock.service"' PKGBUILD ||
   fail "the clock unit is not in sysinit.target.wants"
 pass "the PKGBUILD: dependencies, files, enabled units"
@@ -123,7 +127,7 @@ fi
 pass "the units: order, no restart, no fixed delay"
 
 # --- the scripts parse ---
-for s in redfin-firmware redfin-modem-start redfin-clock; do
+for s in redfin-firmware redfin-modem-start redfin-clock redfin-pd-mapper-needed redfin-bt-addr redfin-charge-watch redfin-audio-setup redfin-adsp-start; do
   [[ -x $s ]] || fail "$s is not executable"
   sh -n "$s"
 done
@@ -308,5 +312,199 @@ mkdir -p "$t/c2/c"; echo 'not a number' >"$t/c2/c/redfin-epoch"; echo '1;reboot'
 clock "$t/c2" 1000 save
 [[ $(cat "$t/c2/c/redfin-epoch") == 'not a number' ]] || fail "a 1970 clock was saved"
 pass "redfin-clock: forwards only, the RTC's difference when it is believable"
+
+# --- package(): what lands where ---
+mkdir -p "$t/src" "$t/pkg"
+: >"$t/src/reboot-to"
+( startdir=$PWD srcdir=$t/src pkgdir=$t/pkg; source ./PKGBUILD; package ) || fail "package() failed"
+for f in \
+  "usr/share/alsa/ucm2/conf.d/sm7250/Google Pixel 5.conf" \
+  usr/share/alsa/ucm2/Google/redfin/HiFi.conf \
+  usr/share/wireplumber/wireplumber.conf.d/50-redfin-audio.conf \
+  usr/lib/udev/rules.d/60-omamobile-redfin-clock.rules \
+  usr/lib/systemd/system/omamobile-redfin-clock-rtc.service \
+  usr/lib/systemd/system/omamobile-redfin-adsp.service \
+  usr/lib/systemd/system/pd-mapper.service.d/10-redfin-pd-mapper.conf \
+  usr/lib/systemd/system/plymouth-start.service.d/10-redfin-no-plymouth.conf \
+  usr/lib/NetworkManager/conf.d/20-omamobile-redfin-mac.conf; do
+  [[ -f $t/pkg/$f ]] || fail "the package lacks /$f"
+done
+for s in redfin-audio-setup redfin-adsp-start redfin-bt-addr redfin-charge-watch redfin-pd-mapper-needed redfin-clock; do
+  [[ -x $t/pkg/usr/lib/omamobile/$s ]] || fail "/usr/lib/omamobile/$s is missing or not executable"
+done
+# Every enabled unit is one the package or a dependency ships
+for l in "$t"/pkg/usr/lib/systemd/system/*.wants/*; do
+  u=${l##*/}
+  [[ -f $t/pkg/usr/lib/systemd/system/$u || -f ../${u%.service}/$u || $u == systemd-networkd.service || $u == sshd.service ]] ||
+    fail "$u is enabled but nobody ships it"
+done
+[[ ! -e $t/pkg/usr/lib/systemd/system/multi-user.target.wants/omamobile-redfin-adsp.service ]] || fail "the ADSP unit is enabled"
+! grep -rq 'usr/local/sbin' "$t/pkg/usr/lib/systemd/system" || fail "a unit runs a hand-made /usr/local copy"
+pass "package(): the UCM name with its spaces, the units, the drop-ins"
+
+# --- the clock once rtc0 is there ---
+r=60-omamobile-redfin-clock.rules
+grep -q 'ACTION=="add", SUBSYSTEM=="rtc", KERNEL=="rtc0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="omamobile-redfin-clock-rtc.service"' $r ||
+  fail "rtc0's arrival does not start the clock unit"
+# udevd has no CAP_SYS_TIME and filters @clock: a RUN+= could not set the clock
+! grep -v '^#' $r | grep -q 'RUN' || fail "the clock rule runs a program from udev"
+if command -v udevadm >/dev/null 2>&1 && udevadm verify --help >/dev/null 2>&1; then
+  udevadm verify --no-style "$PWD/$r" >/dev/null 2>"$t/udev.err" || { cat "$t/udev.err" >&2; fail "udevadm verify rejects $r"; }
+fi
+grep -qx 'ExecStart=/usr/lib/omamobile/redfin-clock restore' omamobile-redfin-clock-rtc.service
+! grep -q '^RemainAfterExit=yes' omamobile-redfin-clock-rtc.service || fail "the RTC restore could not run a second time"
+pass "redfin-clock: restored again when rtc0 registers, through a unit"
+
+# --- the pd-mapper condition ---
+grep -qx 'ExecCondition=/usr/lib/omamobile/redfin-pd-mapper-needed' 10-redfin-pd-mapper.conf
+pdm() { # pdm DIR [MODPROBE]: exit status of the check against a made-up bus
+  env REDFIN_AUX_BUS="$1" REDFIN_PDM_WAIT="${PDM_WAIT:-0}" REDFIN_MODPROBE="${2:-true}" ./redfin-pd-mapper-needed
+}
+mkaux() { mkdir -p "$1/devices" "$1/drivers"; }
+# The kernel serves: a device bound to the driver
+mkaux "$t/a1"; mkdir -p "$t/a1/drivers/qcom-pdm-mapper" "$t/a1/devices/qcom_common.pd-mapper.0" "$t/a1/devices/qcom_common.pd-mapper.1"
+ln -s ../../drivers/qcom-pdm-mapper "$t/a1/devices/qcom_common.pd-mapper.1/driver"
+rc=0; pdm "$t/a1" >/dev/null || rc=$?; ((rc == 1)) || fail "a bound kernel mapper did not skip the daemon ($rc)"
+# The driver is loaded and refused every device: no entry for this SoC
+mkaux "$t/a2"; mkdir -p "$t/a2/drivers/qcom-pdm-mapper" "$t/a2/devices/qcom_common.pd-mapper.0"
+pdm "$t/a2" >/dev/null || fail "an unbound device with the driver loaded did not start the daemon"
+# No such driver in this kernel
+mkaux "$t/a3"; mkdir -p "$t/a3/devices/qcom_common.pd-mapper.0"
+pdm "$t/a3" false >/dev/null || fail "a kernel without qcom_pd_mapper did not start the daemon"
+# Nothing prepared within the wait: the daemon, as without a kernel mapper
+mkaux "$t/a4"
+pdm "$t/a4" >"$t/a4.out" || fail "an undecided wait did not start the daemon"
+grep -q undecided "$t/a4.out" || fail "the undecided case is not logged"
+# The module is still loading when the check starts: it waits for the bind
+mkaux "$t/a5"; mkdir -p "$t/a5/devices/qcom_common.pd-mapper.0"
+( sleep 1.5; mkdir -p "$t/a5/drivers/qcom-pdm-mapper"; ln -s ../../drivers/qcom-pdm-mapper "$t/a5/devices/qcom_common.pd-mapper.0/driver" ) &
+rc=0; PDM_WAIT=5 pdm "$t/a5" >/dev/null || rc=$?
+wait
+((rc == 1)) || fail "a mapper that binds during the wait did not skip the daemon ($rc)"
+pass "redfin-pd-mapper-needed: bound skips; unsupported, absent or undecided starts the daemon"
+
+# --- the boot splash and Wi-Fi's address ---
+grep -qx '\[Unit\]' 10-redfin-no-plymouth.conf
+grep -qx 'ConditionKernelCommandLine=plymouth.graphical' 10-redfin-no-plymouth.conf
+grep -qx '\[connection\]' 20-omamobile-redfin-mac.conf
+grep -qx 'wifi.cloned-mac-address=stable' 20-omamobile-redfin-mac.conf
+pass "plymouth-start needs plymouth.graphical; NetworkManager's stable Wi-Fi address"
+
+# --- redfin-bt-addr against a made-up controller ---
+cat >"$t/btmgmt" <<'BTMGMT'
+#!/bin/sh
+d=$(dirname "$0")
+case "$*" in
+  info) [ -e "$d/bt-configured" ] && echo "hci0:	Primary controller"; exit 0 ;;
+  *public-addr*) echo "$*" >>"$d/bt-calls"; [ -e "$d/bt-accepts" ] && : >"$d/bt-configured"; exit 0 ;;
+esac
+BTMGMT
+chmod +x "$t/btmgmt"
+bt() { env REDFIN_BT_SYS="$t/btsys" REDFIN_MACHINE_ID="$t/machine-id" REDFIN_BTMGMT="$t/btmgmt" REDFIN_BT_WAIT=1 REDFIN_BT_PAUSE=0 ./redfin-bt-addr; }
+echo 0123456789abcdef0123456789abcdef >"$t/machine-id"
+mkdir -p "$t/btsys"
+bt || fail "no controller failed the unit"
+[[ ! -e $t/bt-calls ]] || fail "an address was set with no controller"
+mkdir "$t/btsys/hci0"; : >"$t/bt-accepts"
+bt || fail "redfin-bt-addr failed"
+[[ $(wc -l <"$t/bt-calls") == 1 ]] || fail "not one attempt for a controller that took the address"
+a=$(sed -n 's/.*public-addr \([0-9a-f:]*\)$/\1/p' "$t/bt-calls")
+[[ $a =~ ^[0-9a-f]{2}(:[0-9a-f]{2}){5}$ ]] || fail "not an address: $a"
+(( (0x${a:0:2} & 0x02) == 2 && (0x${a:0:2} & 0x01) == 0 )) || fail "the address is not locally administered unicast"
+rm "$t/bt-configured" "$t/bt-calls"; bt
+[[ $(sed -n 's/.*public-addr //p' "$t/bt-calls") == "$a" ]] || fail "the address is not stable for one machine-id"
+rm "$t/bt-configured" "$t/bt-calls"; echo fedcba9876543210fedcba9876543210 >"$t/machine-id"; bt
+[[ $(sed -n 's/.*public-addr //p' "$t/bt-calls") != "$a" ]] || fail "two installations get the same address"
+for id in $(seq 1 16); do
+  rm -f "$t/bt-configured" "$t/bt-calls"; printf '%032x\n' "$id" >"$t/machine-id"; bt
+  b=$(sed -n 's/.*public-addr \([0-9a-f]*\):.*/\1/p' "$t/bt-calls")
+  (( (0x$b & 0x03) == 2 )) || fail "machine-id $id: the first byte $b is not locally administered unicast"
+done
+rm "$t/bt-calls"; bt
+[[ ! -e $t/bt-calls ]] || fail "a configured controller was given an address again"
+rm "$t/bt-configured" "$t/bt-accepts"; bt || fail "a controller that refuses failed the unit"
+[[ $(wc -l <"$t/bt-calls") == 10 ]] || fail "not ten attempts for a controller that refuses (the boot race)"
+pass "redfin-bt-addr: stable local address from the machine-id, ten tries, never fails"
+
+# --- redfin-charge-watch, one round ---
+mkcharge() { # mkcharge DIR UV MC HEALTH
+  mkdir -p "$1/chg" "$1/gauge" "$1/iio/iio:device0"
+  echo "$2" >"$1/gauge/voltage_now"; echo -500000 >"$1/gauge/current_now"; echo 80 >"$1/gauge/capacity"; echo 250 >"$1/gauge/temp"
+  echo Charging >"$1/chg/status"; echo "$4" >"$1/chg/health"; echo 1500000 >"$1/chg/current_max"
+  echo "$3" >"$1/iio/iio:device0/in_temp_chg_temp_input"
+}
+cw() { env REDFIN_CHARGER="$1/chg" REDFIN_GAUGE="$1/gauge" REDFIN_IIO="$1/iio" REDFIN_CHARGE_LOG="$1/log" REDFIN_CHARGE_ONCE=1 ./redfin-charge-watch; }
+mkcharge "$t/cw1" 4300000 30000 Good; cw "$t/cw1"
+grep -q 'status=Charging health=Good bat_uV=4300000 .*chg_mC=30000' "$t/cw1/log" || fail "the log line: $(cat "$t/cw1/log")"
+[[ $(cat "$t/cw1/chg/status") == Charging ]] || fail "input cut within the limits"
+mkcharge "$t/cw2" 4470000 30000 Good; cw "$t/cw2"
+[[ $(cat "$t/cw2/chg/status") == 0 ]] && grep -q 'INPUT CUT: battery 4470000 uV' "$t/cw2/log" || fail "no cut above 4.46 V"
+mkcharge "$t/cw3" 4300000 45001 Good; cw "$t/cw3"
+[[ $(cat "$t/cw3/chg/status") == 0 ]] && grep -q 'INPUT CUT: charger 45001 mC' "$t/cw3/log" || fail "no cut above 45 C"
+mkcharge "$t/cw4" 4300000 30000 Overheat; cw "$t/cw4"
+[[ $(cat "$t/cw4/chg/status") == 0 ]] && grep -q 'INPUT CUT: health Overheat' "$t/cw4/log" || fail "no cut on Overheat"
+pass "redfin-charge-watch: logs, and cuts input above 4.46 V, above 45 C, on a bad health"
+
+# --- sound ---
+u=ucm2/Google/redfin/HiFi.conf
+[[ $(grep -o "Digital PCM Volume' [0-9]*" $u | sort -u) == "Digital PCM Volume' 657" ]] || fail "the UCM sets an amplifier volume other than 657 (-20 dB)"
+! grep -v '^[[:space:]]*#' $u | grep -Eq 'PlaybackVolume|PlaybackMixerElem' || fail "the UCM offers a hardware volume without speaker protection"
+grep -q 'File "/Google/redfin/HiFi.conf"' ucm2/conf.d/sm7250/Google-Pixel-5.conf || fail "the card's entry does not name the HiFi verb"
+grep -q 'api.alsa.soft-mixer = true' 50-redfin-audio.conf || fail "WirePlumber may move the amplifiers' cap"
+! grep -q '^Wants=.*omamobile-redfin-adsp' omamobile-redfin-audio.service || fail "the audio unit pulls in the ADSP unit"
+mkdir -p "$t/au/bin"
+cat >"$t/au/bin/amixer" <<'AMIXER'
+#!/bin/sh
+echo "$*" >>"$AMIXER_LOG"
+exit 0
+AMIXER
+chmod +x "$t/au/bin/amixer"
+au() { env PATH="$t/au/bin:$PATH" AMIXER_LOG="$t/au/amixer.log" REDFIN_ASOUND_CARDS="$t/au/cards" REDFIN_WAIT=0 \
+  REDFIN_FW_PARAM="$t/au/param" REDFIN_FW_LIB="$t/au/lib" ./redfin-audio-setup; }
+: >"$t/au/cards"; : >"$t/au/param"; mkdir -p "$t/au/lib/updates"
+au >"$t/au/out1" || fail "no card failed the unit"
+grep -q 'no sm7250 sound card' "$t/au/out1" || fail "no card is not reported"
+[[ ! -e $t/au/amixer.log ]] || fail "the mixer was touched without a card"
+printf ' 0 [G5             ]: sm7250 - Google Pixel 5\n                      Google Pixel 5\n' >"$t/au/cards"
+au >"$t/au/out2" || fail "redfin-audio-setup failed"
+grep -q 'cset name=L Digital PCM Volume 657' "$t/au/amixer.log" && grep -q 'cset name=R Digital PCM Volume 657' "$t/au/amixer.log" ||
+  fail "the amplifiers are not set to 657"
+[[ $(grep -c 'Digital PCM Volume' "$t/au/amixer.log") == 2 ]] || fail "an amplifier volume other than the two 657s"
+grep -q 'microphones stay silent' "$t/au/out2" || fail "missing RT5514 firmware is not reported"
+! grep -q 'DSP I2S Capture Switch' "$t/au/amixer.log" || fail "the RT5514 DSP was started without its firmware"
+: >"$t/au/lib/updates/rt5514p_dsp_fw4.bin"; rm "$t/au/amixer.log"
+au >"$t/au/out3" || fail "redfin-audio-setup failed with the firmware"
+grep -q 'DSP I2S Capture Switch on' "$t/au/amixer.log" && grep -q 'MultiMedia2 Mixer PRIMARY_TDM_TX_0 1' "$t/au/amixer.log" ||
+  fail "the microphones are not started and routed"
+pass "sound: -20 dB cap, software volume, the setup with and without its card and firmware"
+
+ad() { env REDFIN_RPROC_SYS="$1/rproc" REDFIN_WAIT=0 REDFIN_FW_PARAM="$1/param" REDFIN_FW_LIB="$1/lib" ./redfin-adsp-start; }
+mkdir -p "$t/ad/rproc/remoteproc0" "$t/ad/lib"; : >"$t/ad/param"
+echo adsp >"$t/ad/rproc/remoteproc0/name"; echo running >"$t/ad/rproc/remoteproc0/state"; echo adsp.mdt >"$t/ad/rproc/remoteproc0/firmware"
+ad "$t/ad" | grep -q 'already running' || fail "a running ADSP is not left alone"
+echo offline >"$t/ad/rproc/remoteproc0/state"
+! ad "$t/ad" >/dev/null 2>&1 || fail "the ADSP was started without adsp.mdt"
+[[ $(cat "$t/ad/rproc/remoteproc0/state") == offline ]] || fail "the ADSP was asked to start without adsp.mdt"
+: >"$t/ad/lib/adsp.mdt"; ad "$t/ad" >/dev/null
+[[ $(cat "$t/ad/rproc/remoteproc0/state") == start ]] || fail "an offline ADSP with its firmware was not started"
+pass "redfin-adsp-start: left alone when running, started only with its firmware"
+
+# --- the install script removes the hand copies, and only those ---
+root=$t/root
+sed -e "s|/etc/|$root/etc/|g" -e "s|/usr/local/|$root/usr/local/|g" omamobile-device-redfin.install >"$t/install.sh"
+mkdir -p "$root"/etc/systemd/system/multi-user.target.wants "$root"/usr/local/sbin "$root"/etc/udev/rules.d "$root"/etc/NetworkManager/conf.d
+for f in redfin-bt-addr redfin-charge-watch; do
+  : >"$root/etc/systemd/system/$f.service"; ln -s "/etc/systemd/system/$f.service" "$root/etc/systemd/system/multi-user.target.wants/$f.service"
+  : >"$root/usr/local/sbin/$f"
+done
+: >"$root/etc/udev/rules.d/60-redfin-clock.rules"; : >"$root/etc/systemd/system/redfin-clock-after-rtc.service"; : >"$root/etc/NetworkManager/conf.d/20-redfin-stable-mac.conf"
+: >"$root/etc/udev/rules.d/70-owner.rules"
+ln -s /usr/lib/systemd/system/omamobile-redfin-adsp.service "$root/etc/systemd/system/multi-user.target.wants/omamobile-redfin-adsp.service"
+ln -s /etc/somewhere/else.service "$root/etc/systemd/system/multi-user.target.wants/omamobile-redfin-audio.service"
+( source "$t/install.sh"; _remove_hand_provisioning )
+left=$(cd "$root" && find . ! -type d | sort)
+[[ $left == $'./etc/systemd/system/multi-user.target.wants/omamobile-redfin-audio.service\n./etc/udev/rules.d/70-owner.rules' ]] ||
+  fail "the install script left or removed the wrong files: $left"
+pass "the install script: the hand copies go, the owner's own files stay"
 
 echo ok redfin

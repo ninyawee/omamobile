@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+# Pixel 5: amplifier safe state, the RT5514 DSP firmware and the mixer
+# routes, once per boot. The kernel boots the ADSP itself (measured on the
+# phone, 2026-12-10), so this does not pull in omamobile-redfin-adsp.service;
+# it is only ordered after it, for a phone where that unit is enabled. The
+# script waits for the card itself.
+[Unit]
+Description=Omamobile: Pixel 5 speaker and microphone setup
+After=omamobile-redfin-adsp.service omamobile-redfin-firmware.service sound.target
+ConditionPathExists=!/etc/omamobile/redfin-audio-disable
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omamobile/redfin-audio-setup
+TimeoutStartSec=3min
+
+[Install]
+WantedBy=multi-user.target

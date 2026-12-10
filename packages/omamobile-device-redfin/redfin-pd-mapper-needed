@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# omamobile redfin-pd-mapper-needed: pd-mapper.service's ExecCondition.
+# Exit 0: start the userspace pd-mapper. Exit 1: the kernel's mapper serves
+# this phone, and the daemon (which then fails and restarts without end) is
+# skipped. systemd neither fails nor restarts a unit skipped this way.
+#
+# The kernel's qcom_pd_mapper (drivers/soc/qcom/qcom_pd_mapper.c) is an
+# auxiliary driver. Each Qualcomm remote processor adds an auxiliary device,
+# qcom_common.pd-mapper.N, when it is prepared for a start (the ADSP boots
+# itself about 5 s into boot). The driver's probe succeeds only after it
+# has registered the locator service (64) on QRTR, and fails with -ENODEV
+# when its table has no entry for the board's SoC. So, once one such device
+# exists:
+#   - a device bound to the driver: the kernel serves, skip the daemon;
+#   - the driver loaded and no device bound: no entry for this SoC, start it;
+#   - the driver neither loaded nor available as a module: start it.
+# While nothing is decided it waits, and after the wait it starts the daemon:
+# the behaviour of a kernel without the mapper.
+aux=${REDFIN_AUX_BUS:-/sys/bus/auxiliary}
+wait_s=${REDFIN_PDM_WAIT:-30}
+modprobe=${REDFIN_MODPROBE:-modprobe}
+
+log() { echo "redfin-pd-mapper-needed: $*"; }
+
+n=0
+while :; do
+  devs=0
+  for d in "$aux"/devices/qcom_common.pd-mapper.*; do
+    [ -e "$d" ] || continue
+    devs=$((devs + 1))
+    if [ -e "$d/driver" ]; then
+      log "${d##*/} is bound to the kernel's mapper: the userspace pd-mapper is not started"
+      exit 1
+    fi
+  done
+  if [ "$devs" -gt 0 ]; then
+    if [ -d "$aux/drivers/qcom-pdm-mapper" ]; then
+      log "the kernel's mapper has no entry for this SoC: starting the userspace pd-mapper"
+      exit 0
+    fi
+    if ! "$modprobe" -n -q qcom_pd_mapper 2>/dev/null; then
+      log "this kernel has no qcom_pd_mapper: starting the userspace pd-mapper"
+      exit 0
+    fi
+  fi
+  n=$((n + 1))
+  if [ "$n" -gt "$wait_s" ]; then
+    log "undecided after ${wait_s} s (no remote processor prepared, or the driver not loaded): starting the userspace pd-mapper"
+    exit 0
+  fi
+  sleep 1
+done

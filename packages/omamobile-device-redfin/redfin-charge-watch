@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# omamobile redfin-charge-watch: log the Pixel 5's charger once a minute and
+# cut USB input if a limit is crossed. Limits: battery above 4.46 V, the
+# charger's temperature sensor above 45 C, or a health of Overheat, Dead or
+# "Unspecified failure". After a cut it waits ten minutes before looking
+# again.
+c=${REDFIN_CHARGER:-/sys/class/power_supply/pm8150b-charger}
+g=${REDFIN_GAUGE:-/sys/class/power_supply/qcom-qg}
+iio=${REDFIN_IIO:-/sys/bus/iio/devices}
+log=${REDFIN_CHARGE_LOG:-/var/log/redfin-charge.log}
+t() { cat "$iio"/*/in_temp_"${1}"_input 2>/dev/null | sort -n | tail -1; }
+while [ -d "$c" ]; do
+  v=$(cat "$g/voltage_now"); i=$(cat "$g/current_now"); s=$(cat "$c/status"); h=$(cat "$c/health")
+  ct=$(t chg_temp); bt=$(cat "$g/temp" 2>/dev/null)
+  echo "$(date '+%F %T') status=$s health=$h bat_uV=$v bat_uA=$i cap=$(cat "$g/capacity") chg_mC=$ct bat_temp=$bt imax=$(cat "$c/current_max")" >> "$log"
+  cut=
+  [ "$v" -gt 4460000 ] && cut="battery $v uV"
+  [ "${ct:-0}" -gt 45000 ] && cut="charger $ct mC"
+  case "$h" in Overheat|Dead|"Unspecified failure") cut="health $h";; esac
+  if [ -n "$cut" ]; then
+    echo 0 > "$c/status"; echo "$(date '+%F %T') INPUT CUT: $cut" >> "$log"
+    [ -z "${REDFIN_CHARGE_ONCE:-}" ] || exit 0
+    sleep 600; continue
+  fi
+  [ -z "${REDFIN_CHARGE_ONCE:-}" ] || exit 0
+  sleep 60
+done

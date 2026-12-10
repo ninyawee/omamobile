@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+# Pixel 5: rtc-pm8xxx is a module and registers about 5 s into boot, after
+# omamobile-redfin-clock.service has restored the clock; its hctosys then
+# sets the system clock back to the RTC's 1970-based count. Restore again
+# once rtc0 is there. Through a unit, not RUN+=: systemd-udevd runs without
+# CAP_SYS_TIME and with the @clock system calls filtered, so a program it
+# starts cannot set the clock.
+ACTION=="add", SUBSYSTEM=="rtc", KERNEL=="rtc0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="omamobile-redfin-clock-rtc.service"

@@ -2,14 +2,19 @@
 pkgname=omamobile-device-redfin
 pkgver=$(cat "${startdir:-.}/version")
 pkgrel=1
-pkgdesc="Omamobile support for the Google Pixel 5 (redfin): storage rules, modem and Wi-Fi start, firmware path, watchdog, clock, reboot-to, USB networking and sshd"
+pkgdesc="Omamobile support for the Google Pixel 5 (redfin): storage rules, modem and Wi-Fi start, firmware path, sound, Bluetooth address, charge watch, watchdog, clock, reboot-to, USB networking and sshd"
 arch=(aarch64)
 url="https://github.com/derekross/omamobile"
 license=(MIT)
 # qrtr, rmtfs, tqftpserv, pd-mapper: the modem's userspace, and Wi-Fi runs
 # inside the modem. mesa and vulkan-freedreno: the Adreno 620's GL and
 # Vulkan drivers ([omamobile]'s Mesa from 1:26.2.4-1.5 builds freedreno).
-depends=(bash systemd openssh util-linux qrtr rmtfs tqftpserv pd-mapper mesa vulkan-freedreno)
+# alsa-utils: amixer, for redfin-audio-setup. bluez-utils: btmgmt, for
+# redfin-bt-addr.
+depends=(bash systemd openssh util-linux qrtr rmtfs tqftpserv pd-mapper mesa vulkan-freedreno alsa-utils bluez-utils)
+# No device package depends on ModemManager: a modem stack comes with the
+# image's board packages (ROOTFS_PACKAGES in device/<codename>/device.conf).
+optdepends=('modemmanager: calls, texts and mobile data over the modem')
 makedepends=(gcc)
 backup=(etc/pacman.d/omamobile-mirrorlist)
 install=omamobile-device-redfin.install
@@ -65,6 +70,46 @@ package() {
     "$pkgdir/usr/lib/omamobile/redfin-clock"
   install -Dm644 "$startdir/omamobile-redfin-clock.service" \
     "$pkgdir/usr/lib/systemd/system/omamobile-redfin-clock.service"
+  # ... and again once the RTC module has set it back to 1970
+  install -Dm644 "$startdir/60-omamobile-redfin-clock.rules" \
+    "$pkgdir/usr/lib/udev/rules.d/60-omamobile-redfin-clock.rules"
+  install -Dm644 "$startdir/omamobile-redfin-clock-rtc.service" \
+    "$pkgdir/usr/lib/systemd/system/omamobile-redfin-clock-rtc.service"
+  # The userspace pd-mapper only on a kernel whose mapper lacks SM7250
+  install -Dm755 "$startdir/redfin-pd-mapper-needed" \
+    "$pkgdir/usr/lib/omamobile/redfin-pd-mapper-needed"
+  install -Dm644 "$startdir/10-redfin-pd-mapper.conf" \
+    "$pkgdir/usr/lib/systemd/system/pd-mapper.service.d/10-redfin-pd-mapper.conf"
+  # Sound: UCM2, WirePlumber, and the once-per-boot setup. The ADSP unit is
+  # installed but not enabled: the kernel boots the ADSP itself.
+  install -Dm644 "$startdir/ucm2/conf.d/sm7250/Google-Pixel-5.conf" \
+    "$pkgdir/usr/share/alsa/ucm2/conf.d/sm7250/Google Pixel 5.conf"
+  install -Dm644 "$startdir/ucm2/Google/redfin/HiFi.conf" \
+    "$pkgdir/usr/share/alsa/ucm2/Google/redfin/HiFi.conf"
+  install -Dm644 "$startdir/50-redfin-audio.conf" \
+    "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/50-redfin-audio.conf"
+  install -Dm755 "$startdir/redfin-audio-setup" \
+    "$pkgdir/usr/lib/omamobile/redfin-audio-setup"
+  install -Dm755 "$startdir/redfin-adsp-start" \
+    "$pkgdir/usr/lib/omamobile/redfin-adsp-start"
+  install -Dm644 "$startdir/omamobile-redfin-audio.service" \
+    "$pkgdir/usr/lib/systemd/system/omamobile-redfin-audio.service"
+  install -Dm644 "$startdir/omamobile-redfin-adsp.service" \
+    "$pkgdir/usr/lib/systemd/system/omamobile-redfin-adsp.service"
+  # Bluetooth's address, the charge log and cut-off, Wi-Fi's address
+  install -Dm755 "$startdir/redfin-bt-addr" \
+    "$pkgdir/usr/lib/omamobile/redfin-bt-addr"
+  install -Dm644 "$startdir/omamobile-redfin-bt-addr.service" \
+    "$pkgdir/usr/lib/systemd/system/omamobile-redfin-bt-addr.service"
+  install -Dm755 "$startdir/redfin-charge-watch" \
+    "$pkgdir/usr/lib/omamobile/redfin-charge-watch"
+  install -Dm644 "$startdir/omamobile-redfin-charge-watch.service" \
+    "$pkgdir/usr/lib/systemd/system/omamobile-redfin-charge-watch.service"
+  install -Dm644 "$startdir/20-omamobile-redfin-mac.conf" \
+    "$pkgdir/usr/lib/NetworkManager/conf.d/20-omamobile-redfin-mac.conf"
+  # No boot splash: plymouthd crashes on this bootloader's console=null
+  install -Dm644 "$startdir/10-redfin-no-plymouth.conf" \
+    "$pkgdir/usr/lib/systemd/system/plymouth-start.service.d/10-redfin-no-plymouth.conf"
   install -Dm644 "$startdir/README.md" \
     "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 "$startdir/LICENSE" \
@@ -79,5 +124,8 @@ package() {
   ln -s ../pd-mapper.service "$wants/pd-mapper.service"
   ln -s ../omamobile-redfin-firmware.service "$wants/omamobile-redfin-firmware.service"
   ln -s ../omamobile-redfin-modem.service "$wants/omamobile-redfin-modem.service"
+  ln -s ../omamobile-redfin-audio.service "$wants/omamobile-redfin-audio.service"
+  ln -s ../omamobile-redfin-bt-addr.service "$wants/omamobile-redfin-bt-addr.service"
+  ln -s ../omamobile-redfin-charge-watch.service "$wants/omamobile-redfin-charge-watch.service"
   ln -s ../omamobile-redfin-clock.service "$sysinit_wants/omamobile-redfin-clock.service"
 }

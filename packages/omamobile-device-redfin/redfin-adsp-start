@@ -1,0 +1,55 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# omamobile redfin-adsp-start: start the Pixel 5's ADSP (the audio and
+# sensor DSP) if the kernel has not done so already.
+#
+# The remoteproc driver tries once, when it binds. That works only if
+# adsp.mdt was reachable at that moment; later it has to be asked. Either
+# way this ends with the ADSP running or with an error that says why not.
+# Nothing here writes to the phone's partitions.
+set -eu
+
+sys=${REDFIN_RPROC_SYS:-/sys/class/remoteproc}
+wait_s=${REDFIN_WAIT:-60}
+param=${REDFIN_FW_PARAM:-/sys/module/firmware_class/parameters/path}
+lib=${REDFIN_FW_LIB:-/usr/lib/firmware}
+
+log() { echo "redfin-adsp-start: $*"; }
+die() { echo "redfin-adsp-start: $*" >&2; exit 1; }
+
+find_adsp() {
+  for r in "$sys"/remoteproc*; do
+    [ -r "$r/name" ] || continue
+    if [ "$(cat "$r/name")" = adsp ]; then echo "$r"; return 0; fi
+  done
+  return 0
+}
+
+# The remoteproc driver is a module: give it time to bind.
+r=
+n=0
+while :; do
+  r=$(find_adsp)
+  [ -z "$r" ] || break
+  n=$((n + 1))
+  [ "$n" -le "$wait_s" ] || die "no remote processor called adsp (is qcom_q6v5_pas loaded?)"
+  sleep 1
+done
+
+state=$(cat "$r/state")
+if [ "$state" = running ]; then
+  log "${r##*/} already running"
+  exit 0
+fi
+
+# Say which file is missing instead of letting the kernel fail with -2.
+fw=$(cat "$r/firmware" 2>/dev/null || echo adsp.mdt)
+found=
+for d in "$(cat "$param" 2>/dev/null)" "$lib/updates" "$lib"; do
+  [ -n "$d" ] || continue
+  if [ -e "$d/$fw" ]; then found=$d; break; fi
+done
+[ -n "$found" ] || die "$fw not found in the firmware path, $lib/updates or $lib"
+
+echo start > "$r/state" || die "the kernel refused to start the ADSP (see the kernel log)"
+log "${r##*/}: $state -> $(cat "$r/state") ($found/$fw)"

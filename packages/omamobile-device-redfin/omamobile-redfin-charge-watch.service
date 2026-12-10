@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# Pixel 5: log the charger once a minute to /var/log/redfin-charge.log and
+# cut USB input when a limit is crossed (the script's header). Waits up to
+# two minutes for the charger driver; restarted if it ever stops.
+[Unit]
+Description=Omamobile: Pixel 5 charge log and safety cut-off
+After=multi-user.target
+
+[Service]
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do [ -d /sys/class/power_supply/pm8150b-charger ] && exit 0; sleep 2; done; exit 0'
+ExecStart=/usr/lib/omamobile/redfin-charge-watch
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

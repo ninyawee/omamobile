@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+# Pixel 5: the ADSP runs the audio services (q6afe, q6asm, q6adm) the sound
+# card is built on, and the sensors. Order: the firmware path and pd-mapper
+# first (pd-mapper reads the adsp*.jsn maps once, at its start; the audio
+# services appear only after it has answered for "avs/audio"), then the ADSP.
+# The script does nothing if the kernel already started it.
+[Unit]
+Description=Omamobile: start the Pixel 5 ADSP (audio and sensors DSP)
+Wants=omamobile-redfin-firmware.service pd-mapper.service
+After=omamobile-redfin-firmware.service pd-mapper.service
+ConditionPathExists=!/etc/omamobile/redfin-adsp-disable
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omamobile/redfin-adsp-start
+TimeoutStartSec=2min
+
+[Install]
+WantedBy=multi-user.target

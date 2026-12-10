@@ -1,0 +1,77 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# omamobile redfin-audio-setup: once per boot, after the sound card is there:
+#   1. the speaker amplifiers' safe state (protection DSP bypassed, so the
+#      digital volume is capped at 657 = -20 dB; 817 = 0 dB);
+#   2. the RT5514's DSP firmware, loaded over SPI by the control
+#      "DSP I2S Capture Switch". On this phone the microphones' I2S stream
+#      comes from that DSP: without it capture returns zeros;
+#   3. the routes, so that plain aplay/arecord work without UCM:
+#        hw:<card>,0  playback  -> both speakers
+#        hw:<card>,1  capture   <- microphones
+# The UCM HiFi verb sets the same values; this script is what loads the DSP.
+# It never fails the boot: it reports and exits 0.
+set -u
+
+wait_s=${REDFIN_WAIT:-60}
+param=${REDFIN_FW_PARAM:-/sys/module/firmware_class/parameters/path}
+lib=${REDFIN_FW_LIB:-/usr/lib/firmware}
+cards=${REDFIN_ASOUND_CARDS:-/proc/asound/cards}
+
+log() { echo "redfin-audio-setup: $*"; }
+
+# " 0 [G5             ]: sm7250 - Google Pixel 5"
+card_index() { sed -n 's/^ *\([0-9][0-9]*\) \[.*\]: sm7250 - .*/\1/p' "$cards" 2>/dev/null | sed -n 1p; }
+
+c=
+n=0
+while :; do
+  c=$(card_index)
+  [ -z "$c" ] || break
+  n=$((n + 1))
+  if [ "$n" -gt "$wait_s" ]; then
+    log "no sm7250 sound card after ${wait_s} s (ADSP not running, or an amplifier did not probe)"
+    exit 0
+  fi
+  sleep 1
+done
+
+set_() { amixer -q -c "$c" cset name="$1" "$2" || log "failed: $1 = $2"; }
+
+for s in L R; do
+  set_ "$s PCM Source" ASP
+  set_ "$s Digital PCM Volume" 657
+done
+set_ "QUIN_TDM_RX_0 Audio Mixer MultiMedia1" 1
+log "card $c: speakers routed, amplifiers at -20 dB"
+
+fw=
+for d in "$(cat "$param" 2>/dev/null)" "$lib/updates" "$lib"; do
+  [ -n "$d" ] || continue
+  if [ -e "$d/rt5514p_dsp_fw4.bin" ]; then fw=$d; break; fi
+done
+if [ -z "$fw" ]; then
+  log "no rt5514p_dsp_fw1..4.bin: microphones stay silent"
+  exit 0
+fi
+
+# The driver resets the chip and retries a failed load three times itself.
+# It answers EBUSY while a stream is open on the codec (the sound server
+# probing the card), so try again a few times.
+ok=
+for try in 1 2 3 4 5 6; do
+  if amixer -q -c "$c" cset name="DSP I2S Capture Switch" on 2>/dev/null; then ok=$try; break; fi
+  sleep 5
+done
+if [ -z "$ok" ]; then
+  log "the RT5514 DSP did not start (see the kernel log): microphones stay silent"
+  exit 0
+fi
+
+set_ "Stereo1 DMIC Mux" DMIC1
+set_ "Sto1 ADC MIXL DMIC Switch" on
+set_ "Sto1 ADC MIXR DMIC Switch" on
+set_ "ADC1 Capture Volume" 52,52
+set_ "MultiMedia2 Mixer QUIN_TDM_TX_0" 0
+set_ "MultiMedia2 Mixer PRIMARY_TDM_TX_0" 1
+log "card $c: RT5514 DSP running (attempt $ok), microphones routed"

@@ -7,12 +7,27 @@
 # where it is what the hand provisioning wrote; nothing is stopped or
 # started here, so a running modem stays as it is until the next boot.
 _remove_hand_provisioning() {
-  local f
-  for f in redfin-firmware redfin-modem; do
+  local f u
+  for f in redfin-firmware redfin-modem redfin-bt-addr redfin-charge-watch; do
     rm -f "/etc/systemd/system/$f.service" \
       "/etc/systemd/system/multi-user.target.wants/$f.service"
   done
-  rm -f /usr/local/sbin/redfin-firmware /usr/local/sbin/redfin-modem-start
+  rm -f /usr/local/sbin/redfin-firmware /usr/local/sbin/redfin-modem-start \
+    /usr/local/sbin/redfin-bt-addr /usr/local/sbin/redfin-charge-watch
+  # 0.3.0: the hand-made clock rule and Wi-Fi address setting; the package
+  # has both under other names
+  rm -f /etc/udev/rules.d/60-redfin-clock.rules \
+    /etc/systemd/system/redfin-clock-after-rtc.service \
+    /etc/NetworkManager/conf.d/20-redfin-stable-mac.conf
+  # The sound tree's own installer enabled its two units with links in /etc.
+  # The package enables the audio unit itself and leaves the ADSP unit off,
+  # so both links go, where they lead to the package's units.
+  for u in omamobile-redfin-adsp omamobile-redfin-audio; do
+    f=/etc/systemd/system/multi-user.target.wants/$u.service
+    if [[ -L $f ]] && [[ $(readlink "$f") == "/usr/lib/systemd/system/$u.service" ]]; then
+      rm -f "$f"
+    fi
+  done
   # The watchdog drop-in written into the first image: the same setting
   f=/etc/systemd/system.conf.d/10-redfin-watchdog.conf
   if [[ -f $f ]] && [[ $(grep -v '^[[:space:]]*$' "$f") == $'[Manager]\nRuntimeWatchdogSec=30s' ]]; then

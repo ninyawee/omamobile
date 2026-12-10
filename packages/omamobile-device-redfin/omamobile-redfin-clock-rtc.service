@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# Pixel 5: started by 60-omamobile-redfin-clock.rules when rtc0 appears,
+# after the RTC driver's hctosys has set the clock to 1970. The RTC keeps
+# counting across reboots, so its reading plus the saved difference is the
+# time. Never backwards.
+[Unit]
+Description=Omamobile: Pixel 5 wall clock restore once the RTC is there
+DefaultDependencies=no
+After=local-fs.target omamobile-redfin-clock.service
+Before=time-sync.target systemd-timesyncd.service chronyd.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/omamobile/redfin-clock restore

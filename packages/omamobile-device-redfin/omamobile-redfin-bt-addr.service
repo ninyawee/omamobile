@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+# Pixel 5: the Bluetooth controller comes up unconfigured (no address) at
+# every boot. Give it one, after bluetoothd, with retries in the script.
+[Unit]
+Description=Omamobile: give the Pixel 5 Bluetooth controller an address
+Wants=bluetooth.service
+After=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/omamobile/redfin-bt-addr
+
+[Install]
+WantedBy=multi-user.target

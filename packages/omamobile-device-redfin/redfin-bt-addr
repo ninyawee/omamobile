@@ -1,0 +1,30 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# omamobile redfin-bt-addr: the Pixel 5's Bluetooth controller comes up
+# without an address (Android's closed service sets it), so BlueZ lists it
+# as unconfigured at every boot. Give it a stable, locally administered
+# unicast address derived from this installation's machine-id.
+#
+# The first attempt at boot raced bluetoothd (2026-12-10), so it tries ten
+# times. It never fails the boot: it exits 0 either way.
+sys=${REDFIN_BT_SYS:-/sys/class/bluetooth}
+machine_id=${REDFIN_MACHINE_ID:-/etc/machine-id}
+btmgmt=${REDFIN_BTMGMT:-btmgmt}
+wait_s=${REDFIN_BT_WAIT:-30}
+pause=${REDFIN_BT_PAUSE:-1}
+
+configured() { "$btmgmt" info 2>/dev/null | grep -q "^hci0"; }
+
+for _ in $(seq 1 "$wait_s"); do [ -e "$sys/hci0" ] && break; sleep "$pause"; done
+[ -e "$sys/hci0" ] || exit 0
+configured && exit 0
+h=$(printf 'redfin-bt-%s' "$(cat "$machine_id")" | sha256sum | cut -c1-12)
+b1=$(printf '%02x' $(( (0x$(echo "$h" | cut -c1-2) | 0x02) & 0xfe )))
+a="$b1:$(echo "$h" | cut -c3-4):$(echo "$h" | cut -c5-6):$(echo "$h" | cut -c7-8):$(echo "$h" | cut -c9-10):$(echo "$h" | cut -c11-12)"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  echo | timeout 10 "$btmgmt" --index 0 public-addr "$a" >/dev/null 2>&1
+  sleep $((2 * pause))
+  configured && exit 0
+  sleep $((3 * pause))
+done
+exit 0
