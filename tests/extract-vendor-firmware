@@ -715,6 +715,160 @@ else
   echo "ok - # skip: no mkfs.ext4 -d and debugfs for the real ext4 checks"
 fi
 
+# --- The Pixel 5 (redfin): Qualcomm files under bare names --------------------
+# A made-up vendor tree: ELF magic where the tool checks for it, JSON maps,
+# QCA TLV headers whose lengths span their files, an empty segment as stock
+# has, and files the tool must leave (the vendor's own old GPU microcode)
+qca_tlv() { # TYPE BODY: the type byte, the body's length in 24 bits, the body
+  local n=${#2}
+  printf "\\$(printf %03o "$1")\\$(printf %03o $((n & 255)))\\$(printf %03o $((n >> 8 & 255)))\\$(printf %03o $((n >> 16)))%s" "$2"
+}
+sqe() { printf "AAAA\\$(printf %03o $(($1 & 255)))\\$(printf %03o $(($1 >> 8)))\\000\\000 microcode"; }   # the version word second
+make_redfin() {
+  local v=$1 g=$2 f
+  mkdir -p "$v/firmware"
+  printf 'ro.product.vendor.device=redfin\nro.vendor.build.fingerprint=fictional/%s\n' "$g" > "$v/build.prop"
+  for f in a620_zap adsp cdsp venus ipa_fws; do
+    printf '\x7fELF %s header %s' "$f" "$g" > "$v/firmware/$f.mdt"
+    echo "$f segment 0 $g" > "$v/firmware/$f.b00"
+    echo "$f segment 2 $g" > "$v/firmware/$f.b02"
+    : > "$v/firmware/$f.b01"   # no file data: stock ships it empty
+  done
+  for f in adspr adsps adspua cdspr modemuw; do echo "{\"sr_domains\": [\"$f $g\"]}" > "$v/firmware/$f.jsn"; done
+  printf '\x7fELF wlan %s' "$g" > "$v/firmware/wlanmdsp.mbn"
+  printf '\001\000\004\004 board data %s' "$g" > "$v/firmware/bdwlan-redfin.bin"
+  qca_tlv 1 "patch $g" > "$v/firmware/crbtfw32.tlv"
+  qca_tlv 4 "nvm $g" > "$v/firmware/crnv32.bin"
+  qca_tlv 4 "nvm u $g" > "$v/firmware/crnv32u.bin"
+  halo "FIRMWARE_HALO_CSPL CAL_CHECKSUM $g" > "$v/firmware/cs35l41-dsp1-spk-prot.wmfw"
+  echo "WMDR left $g" > "$v/firmware/cs35l41-dsp1-spk-prot.bin"
+  echo "WMDR right $g" > "$v/firmware/R-cs35l41-dsp1-spk-prot.bin"
+  echo "WMDR revB2 $g" > "$v/firmware/cs35l41-revB2-dsp1-spk-prot.bin"
+  for f in 1 2 3 4; do echo "dsp $f $g" > "$v/firmware/rt5514_dsp_fw$f.bin"; echo "dsp p $f $g" > "$v/firmware/rt5514p_dsp_fw$f.bin"; done
+  sqe 0x093 > "$v/firmware/a650_sqe.fw"
+  echo "vendor gmu $g" > "$v/firmware/a650_gmu.bin"
+}
+make_lfw() { # DIR SQE-VERSION: a linux-firmware tree, the microcode compressed if zstd is here
+  local d=$1
+  mkdir -p "$d/qcom" "$d/ath10k/WCN3990/hw1.0"
+  if command -v zstd >/dev/null; then sqe "$2" | zstd -q > "$d/qcom/a650_sqe.fw.zst"; else sqe "$2" > "$d/qcom/a650_sqe.fw"; fi
+  echo "upstream gmu" > "$d/qcom/a650_gmu.bin"
+  printf 'QCA-ATH10K\0features' > "$d/ath10k/WCN3990/hw1.0/firmware-5.bin"
+}
+make_redfin "$t/redfin" gen7
+make_lfw "$t/lfw" 0x112
+REDFIN_VENDOR_FILES="a620_zap.b00
+a620_zap.b02
+a620_zap.mdt
+adsp.b00
+adsp.b02
+adsp.mdt
+adspr.jsn
+adsps.jsn
+adspua.jsn
+ath10k/WCN3990/hw1.0/board.bin
+cdsp.b00
+cdsp.b02
+cdsp.mdt
+cdspr.jsn
+cirrus/cs35l41-dsp1-spk-prot-redfin-l.bin
+cirrus/cs35l41-dsp1-spk-prot-redfin-r.bin
+cirrus/cs35l41-dsp1-spk-prot-redfin.wmfw
+ipa_fws.b00
+ipa_fws.b02
+ipa_fws.mdt
+modemuw.jsn
+qca/crbtfw32.tlv
+qca/crnv32.bin
+qca/crnv32u.bin
+rt5514_dsp_fw1.bin
+rt5514_dsp_fw2.bin
+rt5514_dsp_fw3.bin
+rt5514_dsp_fw4.bin
+rt5514p_dsp_fw1.bin
+rt5514p_dsp_fw2.bin
+rt5514p_dsp_fw3.bin
+rt5514p_dsp_fw4.bin
+venus.b00
+venus.b02
+venus.mdt
+wlanmdsp.mbn"
+REDFIN_LFW_FILES="ath10k/WCN3990/hw1.0/firmware-5.bin
+qcom/a650_gmu.bin
+qcom/a650_sqe.fw"
+
+o=$t/redfin-out n=$failed
+if run "$t/redfin" "$t/ext4.img" -d redfin -l "$t/lfw" -o "$o"; then
+  [[ $(listed "$o") == "$(printf '%s\n%s\n' "$REDFIN_VENDOR_FILES" "$REDFIN_LFW_FILES" | LC_ALL=C sort)" ]] ||
+    { listed "$o"; fail "redfin: the checksum list names the mapped files, the segments with data and linux-firmware's three"; }
+  (cd "$o/$FW" && sha256sum --quiet -c "$o/vendor-firmware.sha256") || fail "redfin: the checksums match"
+  [[ $(cat "$o/$FW/adsp.b02") == "adsp segment 2 gen7" && ! -e $o/$FW/adsp.b01 ]] || fail "redfin: segments with data are staged, the empty one is not"
+  [[ $(tail -c 15 "$o/$FW/ath10k/WCN3990/hw1.0/board.bin") == "board data gen7" ]] || fail "redfin: stock's board data is ath10k's board.bin"
+  [[ $(cat "$o/$FW/cirrus/cs35l41-dsp1-spk-prot-redfin-r.bin") == "WMDR right gen7" &&
+     $(cat "$o/$FW/cirrus/cs35l41-dsp1-spk-prot-redfin-l.bin") == "WMDR left gen7" ]] || fail "redfin: left and right tunings keep their sides"
+  [[ $(tail -c 9 "$o/$FW/qcom/a650_sqe.fw") == microcode && $(od -An -tx1 -j4 -N2 "$o/$FW/qcom/a650_sqe.fw" | tr -d ' ') == 1201 ]] ||
+    fail "redfin: the GPU microcode is linux-firmware's, unpacked"
+  [[ $(cat "$o/$FW/qcom/a650_gmu.bin") == "upstream gmu" && ! -e $o/$FW/a650_sqe.fw && ! -e $o/$FW/a650_gmu.bin ]] ||
+    fail "redfin: the vendor's own GPU microcode and GMU firmware are not staged"
+  [[ ! -e $o/$REG ]] || fail "redfin: no sensor registry (the phone has no AoC)"
+  grep -qF 'a650_sqe.fw (version 0x112)' "$t/log" || fail "redfin: the microcode's version is reported"
+  pass_since "$n" "redfin: Qualcomm files under the names the drivers ask for, with linux-firmware's three"
+else
+  cat "$t/log"; fail "redfin: a run with a linux-firmware tree succeeds"
+fi
+
+o=$t/redfin-nolfw n=$failed
+if run "$t/redfin" "$t/ext4.img" -d redfin -o "$o"; then
+  [[ $(listed "$o") == "$REDFIN_VENDOR_FILES" ]] || fail "redfin without -l: only the vendor files are staged"
+  grep -qF 'NOT staged (no -l DIR): qcom/a650_sqe.fw qcom/a650_gmu.bin ath10k/WCN3990/hw1.0/firmware-5.bin' "$t/log" ||
+    fail "redfin without -l: the run names what is missing"
+  pass_since "$n" "redfin without -l: the vendor files alone, and the three missing files named"
+else
+  cat "$t/log"; fail "redfin without -l: the vendor files are staged"
+fi
+if run "$t/redfin" "$t/erofs.img" -d redfin -l "$t/lfw" -o "$t/redfin-erofs"; then
+  [[ $(listed "$t/redfin-erofs") == "$(listed "$t/redfin-out")" ]] && pass "redfin: the same from an EROFS vendor image" ||
+    fail "redfin: the same from an EROFS vendor image"
+else
+  cat "$t/log"; fail "redfin: an EROFS vendor image is read"
+fi
+
+# Refusals: each leaves an earlier generation as it was
+redfin_refuses() { # NAME EXPECTED-ERROR VENDOR ARGS...
+  local name=$1 err=$2 v=$3 o=$t/redfin-refused before; shift 3
+  rm -rf "$o"
+  run "$t/redfin" "$t/ext4.img" -d redfin -l "$t/lfw" -o "$o" || { cat "$t/log"; fail "$name: there is a previous generation to keep"; return; }
+  before=$(snap "$o")
+  if run "$v" "$t/ext4.img" -d redfin -o "$o" "$@"; then fail "$name: refused"; return; fi
+  grep -qF -- "$err" "$t/log" || { cat "$t/log"; fail "$name: says '$err'"; return; }
+  [[ $(snap "$o") == "$before" ]] || { fail "$name: the previous outputs stay as they were"; return; }
+  pass "$name: refused, the previous outputs untouched"
+}
+make_lfw "$t/lfw-old" 0x093
+redfin_refuses "redfin, microcode as old as the vendor's" "is version 0x093; the kernel needs 0x095 or later" "$t/redfin" -l "$t/lfw-old"
+make_lfw "$t/lfw-short" 0x112; rm "$t/lfw-short/qcom/a650_gmu.bin"
+redfin_refuses "redfin, a linux-firmware tree without the GMU firmware" "qcom/a650_gmu.bin is not in the linux-firmware tree" "$t/redfin" -l "$t/lfw-short"
+make_lfw "$t/lfw-wifi" 0x112; echo "not ath10k" > "$t/lfw-wifi/ath10k/WCN3990/hw1.0/firmware-5.bin"
+redfin_refuses "redfin, a Wi-Fi feature file that is not ath10k's" "firmware-5.bin in $t/lfw-wifi is not an ath10k firmware file" "$t/redfin" -l "$t/lfw-wifi"
+redfin_refuses "redfin, -l that is not a directory" "-l needs a directory" "$t/redfin" -l "$t/no-such-tree"
+cp -r "$t/redfin" "$t/redfin-noseg"; rm "$t/redfin-noseg/firmware/venus.b00" "$t/redfin-noseg/firmware/venus.b02"
+redfin_refuses "redfin, a split image with no segment data" "/vendor/firmware/venus has no .bNN segment in this image" "$t/redfin-noseg" -l "$t/lfw"
+cp -r "$t/redfin" "$t/redfin-mdt"; echo "not an ELF" > "$t/redfin-mdt/firmware/adsp.mdt"
+redfin_refuses "redfin, a header file that is not an ELF" "adsp.mdt is not an ELF header" "$t/redfin-mdt" -l "$t/lfw"
+cp -r "$t/redfin" "$t/redfin-jsn"; echo "not json" > "$t/redfin-jsn/firmware/modemuw.jsn"
+redfin_refuses "redfin, a protection-domain map that is not JSON" "modemuw.jsn is not a JSON protection-domain map" "$t/redfin-jsn" -l "$t/lfw"
+cp -r "$t/redfin" "$t/redfin-tlv"; printf '\001\377\377\000short' > "$t/redfin-tlv/firmware/crbtfw32.tlv"
+redfin_refuses "redfin, a Bluetooth patch whose length does not fit" "crbtfw32.tlv is not a QCA Bluetooth patch" "$t/redfin-tlv" -l "$t/lfw"
+cp -r "$t/redfin" "$t/redfin-nv"; qca_tlv 1 "a patch, not an nvm" > "$t/redfin-nv/firmware/crnv32u.bin"
+redfin_refuses "redfin, a patch where the Bluetooth NVM should be" "crnv32u.bin is not a QCA Bluetooth NVM" "$t/redfin-nv" -l "$t/lfw"
+cp -r "$t/redfin" "$t/redfin-amp"; cp "$t/redfin-amp/firmware/cs35l41-dsp1-spk-prot.bin" "$t/redfin-amp/firmware/R-cs35l41-dsp1-spk-prot.bin"
+redfin_refuses "redfin, one tuning for both speakers" "the l and r speaker tunings are the same file" "$t/redfin-amp" -l "$t/lfw"
+redfin_refuses "redfin, another phone's vendor partition" "vendor partition is for 'cheetah', not redfin" "$t/v1" -l "$t/lfw"
+# -l belongs to the Pixel 5 alone
+if run "$t/v1" "$t/ext4.img" -l "$t/lfw" -o "$t/cheetah-l"; then fail "-l with another device: refused"
+elif grep -qF -- "-l is for redfin only" "$t/log" && [[ ! -e $t/cheetah-l ]]; then pass "-l with another device: refused, nothing written"
+else cat "$t/log"; fail "-l with another device: refused, nothing written"; fi
+
 # The lists these tools write (vendor-firmware.sha256, each MANIFEST) are
 # compared between a laptop and a phone: with the locale's own collation the
 # same lines came out in another order under en_US.UTF-8 than under C

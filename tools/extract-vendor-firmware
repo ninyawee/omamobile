@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # extract-vendor-firmware: stage device-specific firmware from the owner's
 # own image. Pixel factory images support cheetah, panther, raven, tegu,
-# husky, akita and kodiak; dipper takes vendor, modem and Bluetooth
+# husky, akita, kodiak and redfin; dipper takes vendor, modem and Bluetooth
 # partition roots (-d).
 #
 # Proprietary firmware is not ours to redistribute, so Omamobile never
@@ -165,6 +165,51 @@
 # and cs40l26-calib.bin are not copied). An OTA's vendor.img (from its
 # payload.bin) works as SOURCE as well as a factory image.
 #
+# The Pixel 5 (-d redfin; Snapdragon 765G, SM7250) has no Broadcom or AoC
+# part: its files are Qualcomm's, under the names the kernel's drivers and
+# the modem's userspace ask for (the device tree's firmware-name values and
+# the drivers' defaults are bare names, so most land in the firmware root):
+#
+#   vendor/firmware/{a620_zap,adsp,cdsp,venus,ipa_fws}.mdt -> the same name  (GPU zap shader, ADSP, CDSP, video, IPA)
+#   vendor/firmware/{a620_zap,adsp,cdsp,venus,ipa_fws}.bNN -> beside its .mdt (qcom_mdt_load reads the segments there;
+#                                            stock's empty ones, which it never asks for, are left out)
+#   vendor/firmware/{adspr,adsps,adspua,cdspr,modemuw}.jsn -> the same name  (pd-mapper's protection-domain maps)
+#   vendor/firmware/wlanmdsp.mbn       -> wlanmdsp.mbn             (the Wi-Fi firmware the modem fetches through tqftpserv)
+#   vendor/firmware/bdwlan-redfin.bin  -> ath10k/WCN3990/hw1.0/board.bin  (ath10k_snoc's board data)
+#   vendor/firmware/crbtfw32.tlv       -> qca/crbtfw32.tlv         (hci_qca, WCN3991 ROM 3.2 patch)
+#   vendor/firmware/crnv32.bin         -> qca/crnv32.bin           (its NVM)
+#   vendor/firmware/crnv32u.bin        -> qca/crnv32u.bin          (its NVM, the name this chip's SoC id selects)
+#   vendor/firmware/cs35l41-dsp1-spk-prot.wmfw   -> cirrus/cs35l41-dsp1-spk-prot-redfin.wmfw    (both amplifiers)
+#   vendor/firmware/cs35l41-dsp1-spk-prot.bin    -> cirrus/cs35l41-dsp1-spk-prot-redfin-l.bin   (left tuning)
+#   vendor/firmware/R-cs35l41-dsp1-spk-prot.bin  -> cirrus/cs35l41-dsp1-spk-prot-redfin-r.bin   (right tuning)
+#   vendor/firmware/rt5514_dsp_fw{1,2,3,4}.bin   -> the same name  (rt5514 microphone DSP)
+#   vendor/firmware/rt5514p_dsp_fw{1,2,3,4}.bin  -> the same name  (the RT5514P's)
+#
+# The modem's own firmware (modem.mdt, its segments, the carrier files) is
+# not in the factory image's vendor partition: the phone reads it from its
+# own modem_a/modem_b partition, mounted read-only by omamobile-device-redfin.
+# The CS35L41 names are the ones wm_adsp asks for once the amplifiers' nodes
+# carry cirrus,subsystem-id "redfin" and the name prefixes L and R, as the
+# Pixel 7 Pro's carry "cheetah"; no unsuffixed .bin, for the same reason as
+# there. Stock also ships revB0 and revB2 builds of these three files; which
+# one stock loads on this phone's amplifiers is not established, and they
+# are not copied.
+#
+# Three of the Pixel 5's files must NOT come from the vendor partition, and
+# -l DIR takes them from a linux-firmware tree (a git checkout, or a
+# directory laid out the same way; a .zst or .xz file is unpacked):
+#
+#   qcom/a650_sqe.fw                      -> qcom/a650_sqe.fw      (Adreno SQE microcode: the vendor's is version
+#                                            0x093, the kernel needs 0x095 or later and refuses older)
+#   qcom/a650_gmu.bin                     -> qcom/a650_gmu.bin     (the GMU firmware that goes with it)
+#   ath10k/WCN3990/hw1.0/firmware-5.bin   -> the same path         (ath10k's feature file; stock has none)
+#
+# They are staged uncompressed because the kernel is built without
+# compressed-firmware support (no CONFIG_FW_LOADER_COMPRESS), so the .zst
+# files of a distribution's linux-firmware packages are invisible to it.
+# Without -l the vendor files alone are staged and the run says what is
+# missing: the GPU and Wi-Fi do not work until the three are there.
+#
 # Output is a tree rooted at /, under usr/lib/firmware/updates (searched before
 # linux-firmware's files, and not owned by any package). Nothing touches the phone.
 # Each run builds a whole new generation in a staging directory inside OUTDIR,
@@ -215,7 +260,7 @@ MAP=(
 
 usage() {
   cat <<USAGE
-Usage: extract-vendor-firmware [-o OUTDIR] [-w WORKDIR] [-f] SOURCE
+Usage: extract-vendor-firmware [-o OUTDIR] [-w WORKDIR] [-d DEV] [-l DIR] [-f] SOURCE
 
   SOURCE   Google factory zip (<device>-*-factory-*.zip), the image-<device>-*.zip
            inside it, or a raw/sparse vendor.img. For dipper, a local backup
@@ -223,7 +268,10 @@ Usage: extract-vendor-firmware [-o OUTDIR] [-w WORKDIR] [-f] SOURCE
   -o DIR   staging root to write into (default: ./out/vendor-firmware); a
            successful run replaces this script's earlier outputs there
   -w DIR   scratch directory for the ~1 GB vendor.img (default: a temp dir in \$TMPDIR)
-  -d DEV   cheetah (default), panther, raven, tegu, husky, akita, kodiak or dipper
+  -d DEV   cheetah (default), panther, raven, tegu, husky, akita, kodiak, redfin or dipper
+  -l DIR   redfin: a linux-firmware tree, for the GPU microcode and the Wi-Fi
+           feature file (qcom/a650_sqe.fw, qcom/a650_gmu.bin,
+           ath10k/WCN3990/hw1.0/firmware-5.bin), which the vendor partition can't give
   -s SKU   husky: the hardware SKU (androidboot.hardware.sku), which picks the NVRAM
   -f       skip the device checks (android-info.txt board=$DEVICE, the vendor build.prop);
            dipper always requires vendor/build.prop to identify the backup as dipper
@@ -240,12 +288,13 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "$1 not found ($2)"; }
 
 OUT="./out/vendor-firmware" WORK="" FORCE="" CAMERA_APEX="" DEVICE_OPT=cheetah
-SKU=""
-while getopts "o:w:c:d:s:fh" opt; do
+SKU="" LFW=""
+while getopts "o:w:c:d:s:l:fh" opt; do
   case $opt in
     o) OUT=$OPTARG ;;
     d) DEVICE_OPT=$OPTARG ;;
     s) SKU=$OPTARG ;;
+    l) LFW=$OPTARG ;;
     c) CAMERA_APEX=$(realpath -m -- "$OPTARG") ;;
     w) WORK=$OPTARG ;;
     f) FORCE=1 ;;
@@ -383,6 +432,41 @@ case $DEVICE_OPT in
       "firmware/cs40l26-dvl.bin|cs40l26-dvl.bin"
       "firmware/cs40l26-calib.wmfw|cs40l26-calib.wmfw"
     ) ;;
+  redfin)
+    # Pixel 5: Qualcomm files under bare names (the header). The split
+    # images' .bNN segments are added once the vendor partition can be read.
+    BOARD="google,redfin"
+    DEVICE="redfin"
+    BT_CHIP=""
+    SPLIT=(a620_zap adsp cdsp venus ipa_fws)
+    MAP=(
+      "firmware/a620_zap.mdt|a620_zap.mdt"
+      "firmware/adsp.mdt|adsp.mdt"
+      "firmware/cdsp.mdt|cdsp.mdt"
+      "firmware/venus.mdt|venus.mdt"
+      "firmware/ipa_fws.mdt|ipa_fws.mdt"
+      "firmware/adspr.jsn|adspr.jsn"
+      "firmware/adsps.jsn|adsps.jsn"
+      "firmware/adspua.jsn|adspua.jsn"
+      "firmware/cdspr.jsn|cdspr.jsn"
+      "firmware/modemuw.jsn|modemuw.jsn"
+      "firmware/wlanmdsp.mbn|wlanmdsp.mbn"
+      "firmware/bdwlan-redfin.bin|ath10k/WCN3990/hw1.0/board.bin"
+      "firmware/crbtfw32.tlv|qca/crbtfw32.tlv"
+      "firmware/crnv32.bin|qca/crnv32.bin"
+      "firmware/crnv32u.bin|qca/crnv32u.bin"
+      "firmware/cs35l41-dsp1-spk-prot.wmfw|cirrus/cs35l41-dsp1-spk-prot-$DEVICE.wmfw"
+      "firmware/cs35l41-dsp1-spk-prot.bin|cirrus/cs35l41-dsp1-spk-prot-$DEVICE-l.bin"
+      "firmware/R-cs35l41-dsp1-spk-prot.bin|cirrus/cs35l41-dsp1-spk-prot-$DEVICE-r.bin"
+      "firmware/rt5514_dsp_fw1.bin|rt5514_dsp_fw1.bin"
+      "firmware/rt5514_dsp_fw2.bin|rt5514_dsp_fw2.bin"
+      "firmware/rt5514_dsp_fw3.bin|rt5514_dsp_fw3.bin"
+      "firmware/rt5514_dsp_fw4.bin|rt5514_dsp_fw4.bin"
+      "firmware/rt5514p_dsp_fw1.bin|rt5514p_dsp_fw1.bin"
+      "firmware/rt5514p_dsp_fw2.bin|rt5514p_dsp_fw2.bin"
+      "firmware/rt5514p_dsp_fw3.bin|rt5514p_dsp_fw3.bin"
+      "firmware/rt5514p_dsp_fw4.bin|rt5514p_dsp_fw4.bin"
+    ) ;;
   dipper)
     DEVICE=dipper
     MAP=(
@@ -396,9 +480,17 @@ case $DEVICE_OPT in
       "bluetooth/image/crnv21.bin|qca/Xiaomi/dipper/crnv21.bin"
       "bluetooth/image/crbtfw21.tlv|qca/crbtfw21.tlv"
     ) ;;
-  *) die "unknown device $DEVICE_OPT (cheetah, panther, raven, tegu, husky, akita, kodiak or dipper)" ;;
+  *) die "unknown device $DEVICE_OPT (cheetah, panther, raven, tegu, husky, akita, kodiak, redfin or dipper)" ;;
 esac
 [[ $DEVICE == husky || -z $SKU ]] || die "-s is for husky only"
+[[ $DEVICE == redfin || -z $LFW ]] || die "-l is for redfin only"
+# linux-firmware's files for the Pixel 5 (the header): path in the tree and
+# under $DEST_REL alike
+LFW_FILES=(qcom/a650_sqe.fw qcom/a650_gmu.bin ath10k/WCN3990/hw1.0/firmware-5.bin)
+if [[ -n $LFW ]]; then
+  [[ -d $LFW ]] || die "-l needs a directory: $LFW"
+  LFW=$(realpath -- "$LFW")
+fi
 # The camera data flow (tools/extract-camera-data) exists for cheetah only
 [[ $DEVICE == cheetah || -z $CAMERA_APEX ]] || die "-c is cheetah's (no camera support for $DEVICE yet)"
 SRC=$(readlink -f "$1")
@@ -585,6 +677,23 @@ else
   [[ -n "$FORCE" ]] || die "build.prop can't be read from vendor.img${reason:+: $reason}; use -f to override"
 fi
 
+# The Pixel 5's split images: every .bNN segment the vendor partition has
+# for each, found in one copy of its firmware directory
+if [[ $DEVICE == redfin ]]; then
+  get_dir firmware "$WORK/vfw" || die "/vendor/firmware is missing from this image or could not be copied"
+  for name in "${SPLIT[@]}"; do
+    segments=0
+    for src in "$WORK/vfw/firmware/$name".b[0-9][0-9]; do
+      # A segment that holds no file data (a .bss, or the hash segment's
+      # padding) is an empty file on stock, and qcom_mdt_load never asks for it
+      [[ -s $src ]] || continue
+      segments=$((segments + 1))
+      MAP+=("firmware/${src##*/}|${src##*/}")
+    done
+    ((segments > 0)) || die "/vendor/firmware/$name has no .bNN segment in this image"
+  done
+fi
+
 # The new generation: everything below is written into $new, which starts
 # empty, so no file from an earlier run can stand in for a missing one.
 mkdir -p "$OUT"
@@ -610,8 +719,8 @@ done
 
 # The AoC's sensor registry (which sensors this board has, their buses and
 # settings), read by omamobile-sensor-proxy; without it only virtual sensors.
-# akita has no AoC driver yet and dipper no AoC sensors, so both skip it.
-if [[ $DEVICE != akita && $DEVICE != dipper ]]; then
+# akita has no AoC driver yet, and dipper and redfin no AoC, so they skip it.
+if [[ $DEVICE != akita && $DEVICE != dipper && $DEVICE != redfin ]]; then
   reg="$new/usr/share/omamobile/sensors"
   get_dir etc/sensors/registry "$reg" ||
     die "/vendor/etc/sensors/registry is missing from this image or could not be copied"
@@ -627,9 +736,65 @@ if [[ -n $CAMERA_APEX ]]; then
   chmod 0644 "$cam_new"
 fi
 
+# linux-firmware's three files for the Pixel 5, unpacked if compressed
+lfw_staged=()
+if [[ $DEVICE == redfin && -n $LFW ]]; then
+  for f in "${LFW_FILES[@]}"; do
+    mkdir -p "$dest/$(dirname "$f")"
+    if [[ -f $LFW/$f ]]; then
+      cp -- "$LFW/$f" "$dest/$f"
+    elif [[ -f $LFW/$f.zst ]]; then
+      need zstd "install zstd"
+      zstd -dcq -- "$LFW/$f.zst" > "$dest/$f" || die "$LFW/$f.zst could not be unpacked"
+    elif [[ -f $LFW/$f.xz ]]; then
+      need xz "install xz"
+      xz -dcq -- "$LFW/$f.xz" > "$dest/$f" || die "$LFW/$f.xz could not be unpacked"
+    else
+      die "$f is not in the linux-firmware tree $LFW"
+    fi
+    [[ -s $dest/$f ]] || die "$f from $LFW is empty"
+    chmod 0644 "$dest/$f"
+    lfw_staged+=("$f")
+    printf '  linux-firmware: %-36s -> /%s/%s\n' "$f" "$DEST_REL" "$f"
+  done
+fi
+
 # Sanity checks: right chip, text NVRAM, Cirrus file formats.
 brcm="$dest/brcm"
-if [[ $DEVICE != dipper ]]; then
+if [[ $DEVICE == redfin ]]; then
+  is_elf() { [[ "$(od -An -tx1 -N4 "$dest/$1" | tr -d ' \n')" == 7f454c46 ]]; }
+  # Each split image starts with an ELF header file
+  for name in "${SPLIT[@]}"; do
+    is_elf "$name.mdt" || die "$name.mdt is not an ELF header (a Qualcomm split image starts with one)"
+  done
+  is_elf wlanmdsp.mbn || die "wlanmdsp.mbn is not an ELF image"
+  for f in adspr adsps adspua cdspr modemuw; do
+    python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); sys.exit(not isinstance(d, dict))' "$dest/$f.jsn" 2>/dev/null ||
+      die "$f.jsn is not a JSON protection-domain map"
+  done
+  # ath10k reads board.bin raw; stock's bdwlan file is not an ELF and not text
+  ! is_elf ath10k/WCN3990/hw1.0/board.bin || die "bdwlan-redfin.bin is an ELF image, not board data"
+  # QCA's TLV files: a type byte and a 24-bit length that spans the rest of
+  # the file. The patch is type 1; stock's NVMs are type 4 around type 2 tags
+  # (btqca's qca_tlv_check_data reads the tags of both).
+  qca_tlv() { # FILE: prints its type if the length fits the file
+    local type l0 l1 l2
+    read -r type l0 l1 l2 < <(od -An -tu1 -N4 "$dest/qca/$1" | tr -s ' ')
+    [[ -n ${l2:-} && $((l0 + (l1 << 8) + (l2 << 16) + 4)) == "$(stat -c %s "$dest/qca/$1")" ]] && echo "$type"
+  }
+  [[ $(qca_tlv crbtfw32.tlv) == 1 ]] || die "crbtfw32.tlv is not a QCA Bluetooth patch (TLV type 1 spanning the file)"
+  for f in crnv32.bin crnv32u.bin; do
+    [[ $(qca_tlv "$f") == [24] ]] || die "$f is not a QCA Bluetooth NVM (TLV type 2 or 4 spanning the file)"
+  done
+  if ((${#lfw_staged[@]})); then
+    # a6xx_ucode_check_version: the word after the first, low 12 bits
+    sqe_ver=$(( $(od -An -tu4 -j4 -N4 "$dest/qcom/a650_sqe.fw" | tr -d ' ') & 0xfff ))
+    ((sqe_ver >= 0x095)) ||
+      die "$(printf 'qcom/a650_sqe.fw in %s is version 0x%03x; the kernel needs 0x095 or later' "$LFW" "$sqe_ver")"
+    [[ "$(head -c 10 "$dest/ath10k/WCN3990/hw1.0/firmware-5.bin")" == QCA-ATH10K ]] ||
+      die "ath10k/WCN3990/hw1.0/firmware-5.bin in $LFW is not an ath10k firmware file"
+  fi
+elif [[ $DEVICE != dipper ]]; then
   grep -aq "$WIFI_CHIP-roml" "$brcm/$FW_BASE.$BOARD.bin" ||
     die "fw_bcmdhd.bin is not a $WIFI_CHIP PCIe firmware"
   [[ -z $BT_CHIP ]] || grep -aq "$BT_CHIP" "$brcm/BCM.$BOARD.hcd" ||
@@ -641,16 +806,19 @@ wmfw_halo() { # WMFW, Halo core (4): what cs_dsp accepts for this part
   [[ "$(head -c4 "$dest/$1")" == WMFW && "$(od -An -tu1 -j10 -N1 "$dest/$1" | tr -d ' ')" == 4 ]] ||
     die "$1 is not a Halo Core WMFW firmware"
 }
-# The speaker amplifiers' protection firmware, on the CS35L41 phones
-if [[ $DEVICE == cheetah || $DEVICE == panther || $DEVICE == raven ]]; then
+# The speaker amplifiers' protection firmware, on the CS35L41 phones (the
+# Pixel 5's tunings are named for left and right, the others' top and bottom)
+amp_a=top amp_b=bottom
+[[ $DEVICE != redfin ]] || amp_a=l amp_b=r
+if [[ $DEVICE == cheetah || $DEVICE == panther || $DEVICE == raven || $DEVICE == redfin ]]; then
   wmfw_halo "cirrus/cs35l41-dsp1-spk-prot-$DEVICE.wmfw"
   grep -aq 'FIRMWARE_HALO_CSPL' "$dest/cirrus/cs35l41-dsp1-spk-prot-$DEVICE.wmfw" ||
     die "cs35l41-dsp1-spk-prot.wmfw is not the CS35L41 speaker protection firmware"
   grep -aq 'CAL_CHECKSUM' "$dest/cirrus/cs35l41-dsp1-spk-prot-$DEVICE.wmfw" ||
     die "cs35l41-dsp1-spk-prot.wmfw has no calibration controls"
-  cmp -s "$dest/cirrus/cs35l41-dsp1-spk-prot-$DEVICE-top.bin" "$dest/cirrus/cs35l41-dsp1-spk-prot-$DEVICE-bottom.bin" &&
-    die "the top and bottom speaker tunings are the same file"
-  for f in top bottom; do
+  cmp -s "$dest/cirrus/cs35l41-dsp1-spk-prot-$DEVICE-$amp_a.bin" "$dest/cirrus/cs35l41-dsp1-spk-prot-$DEVICE-$amp_b.bin" &&
+    die "the $amp_a and $amp_b speaker tunings are the same file"
+  for f in "$amp_a" "$amp_b"; do
     [[ "$(head -c4 "$dest/cirrus/cs35l41-dsp1-spk-prot-$DEVICE-$f.bin")" == WMDR ]] ||
       die "the $f speaker tuning is not a WMDR coefficient file"
   done
@@ -690,18 +858,30 @@ if [[ $DEVICE == panther ]]; then
 fi
 
 ver= bt=""
-if [[ $DEVICE != dipper ]]; then
+if [[ $DEVICE != dipper && $DEVICE != redfin ]]; then
   ver=$(grep -ao 'Version=[0-9.]* ([^)]*)' "$brcm/$FW_BASE.$BOARD.bin" | sed -n 1p)
   [[ -z $BT_CHIP ]] || bt=$(grep -ao "$BT_CHIP[^[]*" "$brcm/BCM.$BOARD.hcd" | sed -n 1p)
 fi
 (cd "$dest" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs sha256sum -- > "$new/vendor-firmware.sha256")
 # The checksum list names exactly the mapped files
-for entry in "${MAP[@]}"; do printf '%s\n' "${entry#*|}"; done | LC_ALL=C sort > "$stage/expected"
+{
+  for entry in "${MAP[@]}"; do printf '%s\n' "${entry#*|}"; done
+  for f in ${lfw_staged[@]+"${lfw_staged[@]}"}; do printf '%s\n' "$f"; done
+} | LC_ALL=C sort > "$stage/expected"
 cut -c67- "$new/vendor-firmware.sha256" | cmp -s - "$stage/expected" ||
   die "the staged firmware is not exactly the mapped files"
 
 if [[ $DEVICE == dipper ]]; then
   say "Mapped Dipper firmware and split Qualcomm modem segments"
+elif [[ $DEVICE == redfin ]]; then
+  say "Qualcomm split images: ${SPLIT[*]} ($(find "$dest" -maxdepth 1 -name '*.b[0-9][0-9]' | wc -l) segments)"
+  say "Wi-Fi board data: ath10k/WCN3990/hw1.0/board.bin ($(stat -c %s "$dest/ath10k/WCN3990/hw1.0/board.bin") bytes); Bluetooth: qca/crbtfw32.tlv and two NVMs"
+  if ((${#lfw_staged[@]})); then
+    say "$(printf 'From linux-firmware: a650_sqe.fw (version 0x%03x), a650_gmu.bin, ath10k firmware-5.bin' "$sqe_ver")"
+  else
+    say "NOT staged (no -l DIR): ${LFW_FILES[*]}"
+    say "The GPU and Wi-Fi need them, uncompressed, from linux-firmware: run again with -l <linux-firmware tree>"
+  fi
 else
 say "Wi-Fi firmware: ${ver:-unknown version}"
 fi
@@ -716,8 +896,8 @@ fi
   say "Video codec firmware: s5p-mfc-v15.fw (version 0x$mfc_ver)"
 [[ $DEVICE == tegu || $DEVICE == kodiak ]] &&
   say "AoC firmware: aoc-$DEVICE.bin ($(stat -c %s "$dest/aoc-$DEVICE.bin") bytes)"
-[[ $DEVICE == cheetah || $DEVICE == panther || $DEVICE == raven ]] &&
-  say "Speaker protection: cs35l41-dsp1-spk-prot-$DEVICE.wmfw and the top and bottom tunings"
+[[ $DEVICE == cheetah || $DEVICE == panther || $DEVICE == raven || $DEVICE == redfin ]] &&
+  say "Speaker protection: cs35l41-dsp1-spk-prot-$DEVICE.wmfw and the $amp_a and $amp_b tunings"
 # Publish: move the previous outputs aside, then the new ones into place, all
 # renames within OUTDIR, then the -c file. A failed move puts it all back.
 publishing=1
