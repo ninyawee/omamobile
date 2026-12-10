@@ -181,8 +181,11 @@ fi
 # Phone scale, seeded once: the Pixel 7 Pro's 1440x3120 at 3 is 480x1040
 # logical; the Pixel 9a's 1080x2424 at 8/3 is 405x909, its owner's choice
 # (device/tegu NOTES, 2026-10-25). monitors.lua is Lua, so 8 / 3 is a value.
+# The Pixel 5's 1080x2340 at 2.25 is 480x1040, the reference phone's logical
+# size, so every layout fits as it does there (at 3 it was 360x780).
 scale=3
 tr -d '\0' < "${OMAMOBILE_DT:-/proc/device-tree}/compatible" 2>/dev/null | grep -c 'google,zumapro-tegu' >/dev/null && scale='8 \/ 3'
+tr '\0' '\n' < "${OMAMOBILE_DT:-/proc/device-tree}/compatible" 2>/dev/null | grep -cx 'google,redfin' >/dev/null && scale=2.25
 if omarchy-done ensure omamobile-monitor-scale; then
   sed -i "s/^local omarchy_monitor_scale = .*/local omarchy_monitor_scale = $scale/" ~/.config/hypr/monitors.lua
 fi

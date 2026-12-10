@@ -60,9 +60,11 @@ printf '[Desktop Entry]\nType=Application\nName=Papers\nExec=papers\n' >"$A/org.
 for b in gs201-cheetah:gs201 zumapro-tegu:zumapro; do
   mkdir -p "$t/dt-${b%%:*}"; printf 'google,%s\0google,%s\0' "${b%%:*}" "${b#*:}" >"$t/dt-${b%%:*}/compatible"
 done
+# ...and the Pixel 5, whose board string has no SoC in it
+mkdir -p "$t/dt-redfin"; printf 'google,redfin\0qcom,sm7250\0' >"$t/dt-redfin/compatible"
 # The panel's modes, from a fake /sys/class/drm: the 7 Pro's by default, the
 # 9a's, a 1080x2400 panel, and none at all
-for p in 1440x3120 1080x2424 1080x2400; do
+for p in 1440x3120 1080x2424 1080x2400 1080x2340; do
   mkdir -p "$t/drm-$p/card2-DSI-1" "$t/drm-$p/card2-DP-1"
   printf '%s\n%s\n' "$p" "${p%x*}x$((${p#*x} / 2))" >"$t/drm-$p/card2-DSI-1/modes"
   echo 3840x2160 >"$t/drm-$p/card2-DP-1/modes"   # an external display isn't the panel
@@ -349,6 +351,17 @@ grep -cx 'local omarchy_monitor_scale = 8 / 3' "$h9/.config/hypr/monitors.lua" >
 grep -cx 'local omarchy_gdk_scale = 2' "$h9/.config/hypr/monitors.lua" >/dev/null || fail "the 9a's GDK_SCALE step is skipped"
 grep -cx -- --force-device-scale-factor=0.70 "$h9/.config/grok-bot-flags.conf" >/dev/null || fail "Grok Bot's factor on the 9a (405 px) is 0.70"
 pass "the Pixel 9a's scale: 8 / 3, GDK_SCALE left at 2, Grok Bot at 0.70"
+
+# The Pixel 5: a new user gets 2.25 (480x1040 logical, the reference phone's
+# size), GDK_SCALE stays 2, and Grok Bot gets the 480 px factor
+h5=$t/redfin; mkdir -p "$h5/.config/hypr" "$h5/.config/omarchy/extensions"
+cp "$H"/.config/hypr/{looknfeel,autostart}.lua "$h5/.config/hypr/"
+printf 'local omarchy_gdk_scale = 2\nlocal omarchy_monitor_scale = "auto"\n' >"$h5/.config/hypr/monitors.lua"
+RUN_HOME=$h5 RUN_DT=$t/dt-redfin RUN_DRM=$t/drm-1080x2340 run
+grep -cx 'local omarchy_monitor_scale = 2.25' "$h5/.config/hypr/monitors.lua" >/dev/null || fail "the Pixel 5's monitor scale is 2.25"
+grep -cx 'local omarchy_gdk_scale = 2' "$h5/.config/hypr/monitors.lua" >/dev/null || fail "the Pixel 5's GDK_SCALE step is skipped"
+grep -cx -- --force-device-scale-factor=0.83 "$h5/.config/grok-bot-flags.conf" >/dev/null || fail "Grok Bot's factor on the Pixel 5 (480 px) is 0.83"
+pass "the Pixel 5's scale: 2.25, GDK_SCALE left at 2, Grok Bot at 0.83"
 
 # Grok Bot's factor follows the panel: 0.62 for a 1080 px panel at scale 3
 # (360 px); no geometry defers only scale, keeping Chromium's other defaults
