@@ -111,6 +111,9 @@ mkdir -p "$state"
 date -Is > "$marker"
 sync -f "$marker" 2>/dev/null || sync
 finish() { rm -f "$marker"; sync -f "$state" 2>/dev/null || sync; }
+# A reboot ordered while the start settles is not a hang: systemd stops this
+# script with SIGTERM, and the marker must not keep the modem off next boot.
+trap 'log "stopped during the start: not a hang, the marker is removed"; finish; exit 1' TERM INT
 
 # 5. No automatic restart while it starts.
 recovery=

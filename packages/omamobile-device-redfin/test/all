@@ -211,7 +211,7 @@ modem() { # modem DIR [ARG...]
   local d=$1; shift
   env REDFIN_RPROC_DIR="$d/rproc" REDFIN_SYS_BLOCK="$d/block" REDFIN_STATE_DIR="$d/state" \
     REDFIN_RMTFS_DIR="$d/rmtfs" REDFIN_FW_PARAM="$d/param" REDFIN_QRTR_LOOKUP="$d/lookup" \
-    REDFIN_QRTR_WAIT=2 REDFIN_RPROC_WAIT=1 REDFIN_SETTLE=2 ./redfin-modem-start "$@"
+    REDFIN_QRTR_WAIT=2 REDFIN_RPROC_WAIT=1 REDFIN_SETTLE="${REDFIN_SETTLE:-2}" ./redfin-modem-start "$@"
 }
 state() { cat "$1/rproc/remoteproc1/state"; }
 
@@ -276,6 +276,21 @@ if [[ -n $blk ]]; then
   [[ ! -e $t/m7/state/redfin-modem-bringup-started ]] || fail "a crash (not a hang) left the hang marker"
   grep -q 'not restarted' "$t/m7.out" || fail "the crash message does not say the modem stays down"
   pass "redfin-modem-start: a modem that crashes is not restarted"
+
+  mkmodem "$t/m8"
+  ( for _ in $(seq 100); do
+      [[ $(state "$t/m8") == start ]] && { echo running >"$t/m8/rproc/remoteproc1/state"; exit 0; }
+      sleep 0.1
+    done ) &
+  ( REDFIN_SETTLE=20 modem "$t/m8" >"$t/m8.out" ) &
+  m8=$!
+  for _ in $(seq 100); do [[ -e $t/m8/state/redfin-modem-bringup-started ]] && break; sleep 0.1; done
+  [[ -e $t/m8/state/redfin-modem-bringup-started ]] || fail "the start under test never wrote its marker"
+  pkill -TERM -P "$m8" -f redfin-modem-start
+  ! wait "$m8" || fail "a start stopped by SIGTERM reported success"
+  wait
+  [[ ! -e $t/m8/state/redfin-modem-bringup-started ]] || fail "a reboot during the start left the hang marker"
+  pass "redfin-modem-start: stopped by a reboot during the start, no hang marker"
 else
   pass "redfin-modem-start: no block device on this machine, the start cases are skipped"
 fi
@@ -433,7 +448,7 @@ mkcharge() { # mkcharge DIR UV MC HEALTH
   echo Charging >"$1/chg/status"; echo "$4" >"$1/chg/health"; echo 1500000 >"$1/chg/current_max"
   echo "$3" >"$1/iio/iio:device0/in_temp_chg_temp_input"
 }
-cw() { env REDFIN_CHARGER="$1/chg" REDFIN_GAUGE="$1/gauge" REDFIN_IIO="$1/iio" REDFIN_CHARGE_LOG="$1/log" REDFIN_CHARGE_ONCE=1 ./redfin-charge-watch; }
+cw() { env REDFIN_CHARGER="$1/chg" REDFIN_GAUGE="$1/gauge" REDFIN_IIO="$1/iio" REDFIN_CHARGE_LOG="$1/log" REDFIN_CHARGE_HELD="$1/held" REDFIN_CHARGE_ONCE=1 ./redfin-charge-watch; }
 mkcharge "$t/cw1" 4300000 30000 Good; cw "$t/cw1"
 grep -q 'status=Charging health=Good bat_uV=4300000 .*chg_mC=30000' "$t/cw1/log" || fail "the log line: $(cat "$t/cw1/log")"
 [[ $(cat "$t/cw1/chg/status") == Charging ]] || fail "input cut within the limits"
@@ -443,7 +458,15 @@ mkcharge "$t/cw3" 4300000 45001 Good; cw "$t/cw3"
 [[ $(cat "$t/cw3/chg/status") == 0 ]] && grep -q 'INPUT CUT: charger 45001 mC' "$t/cw3/log" || fail "no cut above 45 C"
 mkcharge "$t/cw4" 4300000 30000 Overheat; cw "$t/cw4"
 [[ $(cat "$t/cw4/chg/status") == 0 ]] && grep -q 'INPUT CUT: health Overheat' "$t/cw4/log" || fail "no cut on Overheat"
-pass "redfin-charge-watch: logs, and cuts input above 4.46 V, above 45 C, on a bad health"
+echo 41000 >"$t/cw3/iio/iio:device0/in_temp_chg_temp_input"; cw "$t/cw3"
+[[ $(cat "$t/cw3/chg/status") == 0 ]] || fail "input given back at 41 C, before the sensor is under 40 C"
+echo 39000 >"$t/cw3/iio/iio:device0/in_temp_chg_temp_input"; cw "$t/cw3"
+[[ $(cat "$t/cw3/chg/status") == 1 ]] && grep -q 'INPUT RESTORED' "$t/cw3/log" || fail "input not given back once cool"
+echo Charging >"$t/cw1/chg/status"; cw "$t/cw1"
+[[ $(cat "$t/cw1/chg/status") == Charging ]] || fail "the status was written with no cut to undo"
+head -c 1100000 /dev/zero | tr '\0' 'x' | fold -w 100 >"$t/cw1/log"; cw "$t/cw1"
+n=$(wc -l <"$t/cw1/log"); [[ $n -ge 2000 && $n -le 2001 ]] || fail "the log was not cut back: $(wc -l <"$t/cw1/log") lines"
+pass "redfin-charge-watch: logs, cuts input above 4.46 V, above 45 C, on a bad health, gives it back, bounded log"
 
 # --- sound ---
 u=ucm2/Google/redfin/HiFi.conf
